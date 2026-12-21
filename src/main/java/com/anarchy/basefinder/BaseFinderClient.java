@@ -8,6 +8,9 @@ import net.minecraft.block.entity.*;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.render.*;
+import net.minecraft.client.sound.SoundInstance;
+import net.minecraft.client.sound.SoundInstanceListener;
+import net.minecraft.client.sound.WeightedSoundSet;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.text.Text;
@@ -21,12 +24,12 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Anarchy BaseFinder (1.21.11 Fabric)
+ * Anarchy BaseFinder (1.21.11 Fabric - No Mixin Crash Fix)
  * - 보라색: 상자가 밀집된 청크 (6개 이상)
  * - 초록색: 피스톤·상자·모든 블록/발소리 누적 청크 (12회 이상)
  * - 노랑색: 상자·피스톤·발소리가 유독 많이 나는 청크 (5회 이상)
  */
-public class BaseFinderClient implements ClientModInitializer {
+public class BaseFinderClient implements ClientModInitializer, SoundInstanceListener {
     public static final int CHEST_THRESHOLD = 6;
     public static final int GENERAL_SOUND_THRESHOLD = 12;
     public static final int PRIORITY_SOUND_THRESHOLD = 5;
@@ -38,6 +41,7 @@ public class BaseFinderClient implements ClientModInitializer {
     private static final float[] COLOR_YELLOW = {0.92f, 0.70f, 0.03f}; // 상자/피스톤/발소리 집중
 
     private static boolean enabled = true;
+    private static boolean listenerRegistered = false;
     private static KeyBinding toggleKey;
 
     private static final Map<Long, Deque<Long>> generalSoundMap = new ConcurrentHashMap<>();
@@ -54,6 +58,10 @@ public class BaseFinderClient implements ClientModInitializer {
         ));
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (!listenerRegistered && client.getSoundManager() != null) {
+                client.getSoundManager().registerListener(this);
+                listenerRegistered = true;
+            }
             while (toggleKey.wasPressed()) {
                 enabled = !enabled;
                 if (client.player != null) {
@@ -80,6 +88,12 @@ public class BaseFinderClient implements ClientModInitializer {
             Vec3d camPos = context.worldState().cameraRenderState.pos;
             renderChunkHighlights(matrices, camPos, client);
         });
+    }
+
+    @Override
+    public void onSoundPlayed(SoundInstance sound, WeightedSoundSet soundSet, float range) {
+        if (!enabled || sound == null || sound.getId() == null) return;
+        onSoundPlayed(sound.getId().getPath(), sound.getX(), sound.getY(), sound.getZ());
     }
 
     public static void onSoundPlayed(String soundId, double x, double y, double z) {
