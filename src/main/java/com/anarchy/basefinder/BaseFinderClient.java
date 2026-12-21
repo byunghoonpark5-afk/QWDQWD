@@ -3,7 +3,7 @@ package com.anarchy.basefinder;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
-import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
 import net.minecraft.block.entity.*;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.KeyBinding;
@@ -40,7 +40,6 @@ public class BaseFinderClient implements ClientModInitializer {
     private static boolean enabled = true;
     private static KeyBinding toggleKey;
 
-    // 청크별 최근 소리 타임스탬프 (일반 소리 / 핵심 소리)
     private static final Map<Long, Deque<Long>> generalSoundMap = new ConcurrentHashMap<>();
     private static final Map<Long, Deque<Long>> prioritySoundMap = new ConcurrentHashMap<>();
     private static final Map<Long, Integer> chestCountCache = new ConcurrentHashMap<>();
@@ -51,7 +50,7 @@ public class BaseFinderClient implements ClientModInitializer {
                 "key.basefinder.toggle",
                 InputUtil.Type.KEYSYM,
                 GLFW.GLFW_KEY_K,
-                "category.basefinder"
+                KeyBinding.Category.MISC
         ));
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
@@ -72,17 +71,17 @@ public class BaseFinderClient implements ClientModInitializer {
             }
         });
 
-        WorldRenderEvents.AFTER_TRANSLUCENT.register(context -> {
+        WorldRenderEvents.AFTER_ENTITIES.register(context -> {
             if (!enabled) return;
             MinecraftClient client = MinecraftClient.getInstance();
             if (client.world == null || client.player == null) return;
-            renderChunkHighlights(context.matrixStack(), context.camera().getPos(), client);
+            MatrixStack matrices = context.matrices();
+            if (matrices == null) return;
+            Vec3d camPos = context.worldState().cameraRenderState.pos;
+            renderChunkHighlights(matrices, camPos, client);
         });
     }
 
-    /**
-     * SoundSystemMixin에서 호출되어 블록·발소리·피스톤·상자 사운드를 청크 단위로 기록
-     */
     public static void onSoundPlayed(String soundId, double x, double y, double z) {
         if (!enabled || soundId == null) return;
         String id = soundId.toLowerCase(Locale.ROOT);
@@ -180,7 +179,7 @@ public class BaseFinderClient implements ClientModInitializer {
         if (activeChunks.isEmpty()) return;
 
         VertexConsumerProvider.Immediate consumers = client.getBufferBuilders().getEntityVertexConsumers();
-        VertexConsumer buffer = consumers.getBuffer(RenderLayer.getDebugFilledBox());
+        VertexConsumer buffer = consumers.getBuffer(RenderLayers.debugFilledBox());
 
         matrices.push();
         matrices.translate(-camPos.x, -camPos.y, -camPos.z);
@@ -196,7 +195,6 @@ public class BaseFinderClient implements ClientModInitializer {
             int maxX = minX + 16;
             int maxZ = minZ + 16;
 
-            // 청크 바닥 평면 하이라이트 렌더링
             buffer.vertex(mat, minX, renderY, minZ).color(color[0], color[1], color[2], OVERLAY_ALPHA);
             buffer.vertex(mat, minX, renderY, maxZ).color(color[0], color[1], color[2], OVERLAY_ALPHA);
             buffer.vertex(mat, maxX, renderY, maxZ).color(color[0], color[1], color[2], OVERLAY_ALPHA);
