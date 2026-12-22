@@ -23,10 +23,13 @@ import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.decoration.ArmorStandEntity;
 import net.minecraft.entity.vehicle.AbstractMinecartEntity;
+import net.minecraft.registry.RegistryKey;
 import net.minecraft.text.Text;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
+import net.minecraft.util.math.GlobalPos;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.World;
 import net.minecraft.world.chunk.ChunkSection;
 import net.minecraft.world.chunk.WorldChunk;
 import org.joml.Matrix4f;
@@ -37,17 +40,20 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Anarchy BaseFinder (1.21.11 Fabric)
+ * - 검정: 최적의 지하 기지(덮여있고 상자 5+ 또는 하양 10+), 죽은 좌표, 구조물 안내
  * - 주황: 플레이어 (1명만 있어도 청크 표시 + 발광 + 선)
- * - 빨강: 고대 잔해, 심층암 에메랄드, 심층암 석탄, 리스폰 정박기
- * - 하양: 레드스톤 관련 블록 + 레일/수레
+ * - 빨강: 고대 잔해, 심층암 에메랄드, 심층암 석탄, 리스폰 정박기, 다이아몬드 블록
+ * - 하양: 레드스톤 관련 블록 + 레일 + 수레 + 갑옷 거치대
  * - 보라: 상자/통/셜커 (3개 이상 청크 + 개별 발광 + 선)
  * - 파랑: 자란 자수정 (AMETHYST_CLUSTER)
  * - 노랑: 상자·피스톤·타인 발소리 집중 (5회 이상)
  * - 초록: 일반 블록 소리 다발 (12회 이상)
- * - J 키: 기능 ON/OFF 및 관전 모드 메뉴 | K / ESC: 관전 중단 (평소 K는 전체 ON/OFF)
+ * - J 키: 기능 ON/OFF, 최적의 기지 찾기, 관전 모드 메뉴 | K / ESC: 관전 중단
  */
 public class BaseFinderClient implements ClientModInitializer, SoundInstanceListener {
     public static final int CHEST_THRESHOLD = 3;
+    public static final int BEST_BASE_CHEST_THRESHOLD = 5;
+    public static final int BEST_BASE_WHITE_THRESHOLD = 10;
     public static final int GENERAL_SOUND_THRESHOLD = 12;
     public static final int PRIORITY_SOUND_THRESHOLD = 5;
     public static final long SOUND_WINDOW_MS = 45000L;
@@ -56,17 +62,21 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
     public static final int MAX_TARGETS_PER_TYPE = 16;
 
     // 색상 정의
+    private static final float[] COLOR_BLACK  = {0.06f, 0.06f, 0.08f}; // 최적 기지 / 죽은 좌표 / 구조물
     private static final float[] COLOR_ORANGE = {1.00f, 0.55f, 0.08f}; // 플레이어
-    private static final float[] COLOR_RED    = {0.95f, 0.18f, 0.22f}; // 고대잔해/심층암에메랄드/석탄/정박기
-    private static final float[] COLOR_WHITE  = {1.00f, 1.00f, 1.00f}; // 레드스톤/수레
+    private static final float[] COLOR_RED    = {0.95f, 0.18f, 0.22f}; // 고대잔해/심층암에메랄드/석탄/정박기/다이아블록
+    private static final float[] COLOR_WHITE  = {1.00f, 1.00f, 1.00f}; // 레드스톤/수레/갑옷거치대
     private static final float[] COLOR_PURPLE = {0.66f, 0.33f, 0.97f}; // 상자
     private static final float[] COLOR_CYAN   = {0.13f, 0.83f, 0.93f}; // 자란 자수정
     private static final float[] COLOR_YELLOW = {0.95f, 0.75f, 0.05f}; // 상자/피스톤/타인 발소리
     private static final float[] COLOR_GREEN  = {0.13f, 0.77f, 0.37f}; // 일반 블록 소리
 
-    // J 메뉴에서 켜고 끌 수 있는 설정 (선 기능 포함 기본 전부 ON)
+    // J 메뉴 토글 설정 (선 기능 기본 ON)
     public static boolean enabled = true;
     public static boolean showTracers = true;
+    public static boolean showBestBase = false;
+    public static boolean showDeathPos = true;
+    public static boolean showStructures = true;
     public static boolean showPlayers = true;
     public static boolean showRare = true;
     public static boolean showRedstone = true;
@@ -78,6 +88,11 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
     // 관전(자유 카메라) 상태
     public static boolean freecamActive = false;
     private static ArmorStandEntity freecamEntity = null;
+
+    // 죽은 좌표 클라이언트 백업 추적
+    private static Vec3d manualDeathPos = null;
+    private static RegistryKey<World> manualDeathDim = null;
+    private static boolean wasDeadLastTick = false;
 
     private static boolean listenerRegistered = false;
     private static KeyBinding toggleKey;
@@ -100,7 +115,17 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             Blocks.ANCIENT_DEBRIS,
             Blocks.DEEPSLATE_EMERALD_ORE,
             Blocks.DEEPSLATE_COAL_ORE,
-            Blocks.RESPAWN_ANCHOR
+            Blocks.RESPAWN_ANCHOR,
+            Blocks.DIAMOND_BLOCK
+    );
+
+    private static final Set<Block> STRUCTURE_BLOCKS = Set.of(
+            Blocks.SPAWNER,
+            Blocks.TRIAL_SPAWNER,
+            Blocks.VAULT,
+            Blocks.END_PORTAL_FRAME,
+            Blocks.SCULK_SHRIEKER,
+            Blocks.BELL
     );
 
     // 소리 추적
@@ -114,12 +139,16 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
     private static final Map<Long, List<BlockPos>> amethystPositionsByChunk = new ConcurrentHashMap<>();
     private static final Map<Long, List<BlockPos>> redstonePositionsByChunk = new ConcurrentHashMap<>();
     private static final Map<Long, List<BlockPos>> rarePositionsByChunk = new ConcurrentHashMap<>();
+    private static final Map<Long, List<BlockPos>> structurePositionsByChunk = new ConcurrentHashMap<>();
     private static final Set<Long> scannedBlockChunks = ConcurrentHashMap.newKeySet();
 
     private static final Set<Long> playerChunkSet = ConcurrentHashMap.newKeySet();
     private static final List<Vec3d> otherPlayerPositions = Collections.synchronizedList(new ArrayList<>());
-    private static final Set<Long> minecartChunkSet = ConcurrentHashMap.newKeySet();
-    private static final List<Vec3d> minecartPositions = Collections.synchronizedList(new ArrayList<>());
+    private static final Map<Long, Integer> whiteEntityCountByChunk = new ConcurrentHashMap<>();
+    private static final List<Vec3d> whiteEntityPositions = Collections.synchronizedList(new ArrayList<>());
+
+    // 최적의 지하 기지 후보 (청크 -> 대표 좌표)
+    private static final Map<Long, Vec3d> bestBaseCandidates = new ConcurrentHashMap<>();
 
     @Override
     public void onInitializeClient() {
@@ -145,8 +174,17 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
 
             if (client.world == null || client.player == null) {
                 if (freecamActive) stopFreecam(client);
+                wasDeadLastTick = false;
                 return;
             }
+
+            // 죽은 좌표 자동 기록
+            boolean deadNow = client.player.isDead() || client.player.getHealth() <= 0.0f;
+            if (deadNow && !wasDeadLastTick) {
+                manualDeathPos = new Vec3d(client.player.getX(), client.player.getY() + 0.5, client.player.getZ());
+                manualDeathDim = client.world.getRegistryKey();
+            }
+            wasDeadLastTick = deadNow;
 
             // J 키: 설정 GUI 열기
             while (menuKey.wasPressed()) {
@@ -167,7 +205,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 }
             }
 
-            // 관전 모드 틱 처리 (ESC로 메뉴가 열리면 자동 중단)
+            // 관전 모드 틱 처리 (ESC 등으로 화면이 열리면 자동 중단)
             if (freecamActive) {
                 if (client.currentScreen != null) {
                     stopFreecam(client);
@@ -184,6 +222,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 if (time % 10 == 0) {
                     scanChests(client);
                     pruneOldSounds(System.currentTimeMillis());
+                    recomputeBestBases(client);
                 }
                 if (time % 15 == 0) {
                     scanSpecialBlocks(client);
@@ -204,23 +243,32 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
 
     public static void startFreecam(MinecraftClient client) {
         if (client.world == null || client.player == null) return;
-        freecamEntity = new ArmorStandEntity(
-                client.world,
-                client.player.getX(),
-                client.player.getY() + 0.5,
-                client.player.getZ()
-        );
+        double startX = client.player.getX();
+        double startY = client.player.getY() + 0.5;
+        double startZ = client.player.getZ();
+        float yaw = client.player.getYaw();
+        float pitch = client.player.getPitch();
+
+        freecamEntity = new ArmorStandEntity(client.world, startX, startY, startZ);
         freecamEntity.setInvisible(true);
         freecamEntity.setNoGravity(true);
         freecamEntity.noClip = true;
-        freecamEntity.setYaw(client.player.getYaw());
-        freecamEntity.setPitch(client.player.getPitch());
-        freecamEntity.setHeadYaw(client.player.getYaw());
+        freecamEntity.setPosition(startX, startY, startZ);
+        freecamEntity.setYaw(yaw);
+        freecamEntity.setPitch(pitch);
+        freecamEntity.setHeadYaw(yaw);
+        // 깜박거림 방지: 보간 기준 좌표를 시작 위치와 각도로 즉시 맞춤
+        freecamEntity.resetPosition();
+        freecamEntity.lastX = startX;
+        freecamEntity.lastY = startY;
+        freecamEntity.lastZ = startZ;
+        freecamEntity.lastYaw = yaw;
+        freecamEntity.lastPitch = pitch;
 
         client.setCameraEntity(freecamEntity);
         freecamActive = true;
         client.player.sendMessage(
-                Text.literal("§b[관전 모드 시작] §fWASD/스페이스/시프트 이동 | §eESC 또는 K로 중단"),
+                Text.literal("§b[관전 모드] §fWASD/스페이스/시프트 이동 | §eESC 또는 K로 중단"),
                 true
         );
     }
@@ -240,8 +288,15 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             return;
         }
 
-        // 본체 이동 방지
+        // 본체 미끄러짐 최소화
         client.player.setVelocity(Vec3d.ZERO);
+
+        // 현재 위치를 이전 프레임 보간 기준으로 저장 (깜박임 완전 제거)
+        freecamEntity.lastX = freecamEntity.getX();
+        freecamEntity.lastY = freecamEntity.getY();
+        freecamEntity.lastZ = freecamEntity.getZ();
+        freecamEntity.lastYaw = freecamEntity.getYaw();
+        freecamEntity.lastPitch = freecamEntity.getPitch();
 
         float yaw = client.player.getYaw();
         float pitch = client.player.getPitch();
@@ -262,11 +317,11 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             move = move.normalize().multiply(speed);
         }
 
-        double nx = freecamEntity.getX() + move.x;
-        double ny = freecamEntity.getY() + move.y;
-        double nz = freecamEntity.getZ() + move.z;
-
-        freecamEntity.setPosition(nx, ny, nz);
+        freecamEntity.setPosition(
+                freecamEntity.getX() + move.x,
+                freecamEntity.getY() + move.y,
+                freecamEntity.getZ() + move.z
+        );
         freecamEntity.setYaw(yaw);
         freecamEntity.setPitch(pitch);
         freecamEntity.setHeadYaw(yaw);
@@ -331,8 +386,8 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
     private static void scanEntities(MinecraftClient client) {
         playerChunkSet.clear();
         otherPlayerPositions.clear();
-        minecartChunkSet.clear();
-        minecartPositions.clear();
+        whiteEntityCountByChunk.clear();
+        whiteEntityPositions.clear();
 
         // 다른 플레이어 탐지 (1명만 있어도 주황 청크)
         for (AbstractClientPlayerEntity p : client.world.getPlayers()) {
@@ -344,14 +399,16 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             playerChunkSet.add(ChunkPos.toLong(cx, cz));
         }
 
-        // 수레 엔티티 탐지 (하얀색)
+        // 수레 + 갑옷 거치대 탐지 (하얀색)
         for (Entity e : client.world.getEntities()) {
-            if (e instanceof AbstractMinecartEntity) {
-                Vec3d pos = new Vec3d(e.getX(), e.getY() + 0.4, e.getZ());
-                minecartPositions.add(pos);
+            if (e == freecamEntity) continue;
+            if (e instanceof AbstractMinecartEntity || e instanceof ArmorStandEntity) {
+                Vec3d pos = new Vec3d(e.getX(), e.getY() + 0.5, e.getZ());
+                whiteEntityPositions.add(pos);
                 int cx = ((int) Math.floor(e.getX())) >> 4;
                 int cz = ((int) Math.floor(e.getZ())) >> 4;
-                minecartChunkSet.add(ChunkPos.toLong(cx, cz));
+                long key = ChunkPos.toLong(cx, cz);
+                whiteEntityCountByChunk.merge(key, 1, Integer::sum);
             }
         }
     }
@@ -412,6 +469,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 List<BlockPos> amethysts = new ArrayList<>();
                 List<BlockPos> redstones = new ArrayList<>();
                 List<BlockPos> rares = new ArrayList<>();
+                List<BlockPos> structures = new ArrayList<>();
 
                 ChunkSection[] sections = chunk.getSectionArray();
                 int bottomSection = chunk.getBottomSectionCoord();
@@ -424,7 +482,8 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                         Block b = state.getBlock();
                         return b == Blocks.AMETHYST_CLUSTER
                                 || RARE_BLOCKS.contains(b)
-                                || REDSTONE_BLOCKS.contains(b);
+                                || REDSTONE_BLOCKS.contains(b)
+                                || STRUCTURE_BLOCKS.contains(b);
                     });
                     if (!maybeInteresting) continue;
 
@@ -443,6 +502,8 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                                     rares.add(new BlockPos(baseX + lx, baseY + ly, baseZ + lz));
                                 } else if (REDSTONE_BLOCKS.contains(b)) {
                                     redstones.add(new BlockPos(baseX + lx, baseY + ly, baseZ + lz));
+                                } else if (STRUCTURE_BLOCKS.contains(b)) {
+                                    structures.add(new BlockPos(baseX + lx, baseY + ly, baseZ + lz));
                                 }
                             }
                         }
@@ -452,6 +513,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 updateMapList(amethystPositionsByChunk, key, amethysts);
                 updateMapList(redstonePositionsByChunk, key, redstones);
                 updateMapList(rarePositionsByChunk, key, rares);
+                updateMapList(structurePositionsByChunk, key, structures);
             }
         }
 
@@ -459,6 +521,69 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         amethystPositionsByChunk.keySet().retainAll(loadedKeys);
         redstonePositionsByChunk.keySet().retainAll(loadedKeys);
         rarePositionsByChunk.keySet().retainAll(loadedKeys);
+        structurePositionsByChunk.keySet().retainAll(loadedKeys);
+    }
+
+    /**
+     * 최적의 지하 기지 후보 계산:
+     * - 상자/통/셜커 5개 이상 OR 하얀색(레드스톤+수레+갑옷거치대) 10개 이상
+     * - 그리고 해당 위치의 윗면이 하늘에 노출되지 않은(덮여있는) 지하 공간이어야 함
+     */
+    private static void recomputeBestBases(MinecraftClient client) {
+        bestBaseCandidates.clear();
+        if (client.world == null) return;
+
+        Set<Long> keys = new HashSet<>();
+        keys.addAll(chestPositionsByChunk.keySet());
+        keys.addAll(redstonePositionsByChunk.keySet());
+        keys.addAll(whiteEntityCountByChunk.keySet());
+
+        for (Long key : keys) {
+            List<BlockPos> chests = chestPositionsByChunk.getOrDefault(key, Collections.emptyList());
+            List<BlockPos> redstones = redstonePositionsByChunk.getOrDefault(key, Collections.emptyList());
+            int whiteEntities = whiteEntityCountByChunk.getOrDefault(key, 0);
+
+            int chestCount = chests.size();
+            int whiteTotal = redstones.size() + whiteEntities;
+
+            if (chestCount < BEST_BASE_CHEST_THRESHOLD && whiteTotal < BEST_BASE_WHITE_THRESHOLD) {
+                continue;
+            }
+
+            // 지하(윗면이 덮여있는지) 확인
+            BlockPos coveredAnchor = findCoveredBlock(client, chests);
+            if (coveredAnchor == null) {
+                coveredAnchor = findCoveredBlock(client, redstones);
+            }
+            if (coveredAnchor != null) {
+                bestBaseCandidates.put(key, Vec3d.ofCenter(coveredAnchor));
+            }
+        }
+    }
+
+    private static BlockPos findCoveredBlock(MinecraftClient client, List<BlockPos> positions) {
+        for (BlockPos pos : positions) {
+            // 하늘이 직접 보이지 않으면 위가 블록으로 덮여있는 지하/실내
+            if (!client.world.isSkyVisible(pos.up())) {
+                return pos;
+            }
+        }
+        return null;
+    }
+
+    private static Vec3d getActiveDeathPos(MinecraftClient client) {
+        if (client.player == null || client.world == null) return null;
+        Optional<GlobalPos> opt = client.player.getLastDeathPos();
+        if (opt.isPresent()) {
+            GlobalPos gp = opt.get();
+            if (gp.dimension().equals(client.world.getRegistryKey())) {
+                return Vec3d.ofCenter(gp.pos());
+            }
+        }
+        if (manualDeathPos != null && manualDeathDim != null && manualDeathDim.equals(client.world.getRegistryKey())) {
+            return manualDeathPos;
+        }
+        return null;
     }
 
     private static void updateMapList(Map<Long, List<BlockPos>> map, long key, List<BlockPos> list) {
@@ -487,6 +612,9 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
     }
 
     private static float[] resolveChunkColor(long chunkKey) {
+        if (showBestBase && bestBaseCandidates.containsKey(chunkKey)) {
+            return COLOR_BLACK;
+        }
         if (showPlayers && playerChunkSet.contains(chunkKey)) {
             return COLOR_ORANGE;
         }
@@ -499,7 +627,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         if (showChests && chestPositionsByChunk.getOrDefault(chunkKey, Collections.emptyList()).size() >= CHEST_THRESHOLD) {
             return COLOR_PURPLE;
         }
-        if (showRedstone && (redstonePositionsByChunk.containsKey(chunkKey) || minecartChunkSet.contains(chunkKey))) {
+        if (showRedstone && (redstonePositionsByChunk.containsKey(chunkKey) || whiteEntityCountByChunk.containsKey(chunkKey))) {
             return COLOR_WHITE;
         }
         if (showAmethyst && amethystPositionsByChunk.containsKey(chunkKey)) {
@@ -513,18 +641,25 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
 
     private static void renderAll(MatrixStack matrices, Vec3d camPos, MinecraftClient client) {
         Set<Long> activeChunks = new HashSet<>();
+        if (showBestBase) activeChunks.addAll(bestBaseCandidates.keySet());
         if (showPlayers) activeChunks.addAll(playerChunkSet);
         if (showRare) activeChunks.addAll(rarePositionsByChunk.keySet());
         if (showRedstone) {
             activeChunks.addAll(redstonePositionsByChunk.keySet());
-            activeChunks.addAll(minecartChunkSet);
+            activeChunks.addAll(whiteEntityCountByChunk.keySet());
         }
         if (showChests) activeChunks.addAll(chestPositionsByChunk.keySet());
         if (showAmethyst) activeChunks.addAll(amethystPositionsByChunk.keySet());
         if (showPrioritySounds) activeChunks.addAll(prioritySoundMap.keySet());
         if (showGeneralSounds) activeChunks.addAll(generalSoundMap.keySet());
 
-        if (activeChunks.isEmpty() && otherPlayerPositions.isEmpty() && minecartPositions.isEmpty()) return;
+        Vec3d deathPos = showDeathPos ? getActiveDeathPos(client) : null;
+        List<BlockPos> nearestStructures = showStructures ? collectNearest(structurePositionsByChunk.values(), camPos, MAX_TARGETS_PER_TYPE) : Collections.emptyList();
+
+        if (activeChunks.isEmpty() && otherPlayerPositions.isEmpty() && whiteEntityPositions.isEmpty()
+                && deathPos == null && nearestStructures.isEmpty()) {
+            return;
+        }
 
         VertexConsumerProvider.Immediate consumers = client.getBufferBuilders().getEntityVertexConsumers();
 
@@ -536,7 +671,6 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         Vec3d look = Vec3d.fromPolar(client.player.getPitch(), client.player.getYaw()).normalize();
         Vec3d tracerStart = camPos.add(look.multiply(0.6));
 
-        // 수집 목록
         List<BlockPos> nearestChests = showChests ? collectNearest(chestPositionsByChunk.values(), camPos, MAX_TARGETS_PER_TYPE) : Collections.emptyList();
         List<BlockPos> nearestAmethysts = showAmethyst ? collectNearest(amethystPositionsByChunk.values(), camPos, MAX_TARGETS_PER_TYPE) : Collections.emptyList();
         List<BlockPos> nearestRedstones = showRedstone ? collectNearest(redstonePositionsByChunk.values(), camPos, MAX_TARGETS_PER_TYPE) : Collections.emptyList();
@@ -563,7 +697,27 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             drawDoubleSidedHorizontalQuad(boxBuf, mat, minX, chunkY, minZ, minX + 16, minZ + 16, color, CHUNK_ALPHA);
         }
 
-        // 플레이어 발광 박스 (주황)
+        // 검정: 최적의 지하 기지 3D 박스
+        if (showBestBase) {
+            for (Vec3d p : bestBaseCandidates.values()) {
+                drawFilledBox(boxBuf, mat, (float) p.x - 0.7f, (float) p.y - 0.7f, (float) p.z - 0.7f,
+                        (float) p.x + 0.7f, (float) p.y + 0.7f, (float) p.z + 0.7f, COLOR_BLACK, 0.75f);
+            }
+        }
+
+        // 검정: 죽은 좌표 3D 기둥
+        if (deathPos != null) {
+            drawFilledBox(boxBuf, mat, (float) deathPos.x - 0.35f, (float) deathPos.y - 1.0f, (float) deathPos.z - 0.35f,
+                    (float) deathPos.x + 0.35f, (float) deathPos.y + 4.0f, (float) deathPos.z + 0.35f, COLOR_BLACK, 0.75f);
+        }
+
+        // 검정: 구조물 핵심 블록 3D 박스
+        for (BlockPos pos : nearestStructures) {
+            drawFilledBox(boxBuf, mat, pos.getX() - 0.04f, pos.getY() - 0.04f, pos.getZ() - 0.04f,
+                    pos.getX() + 1.04f, pos.getY() + 1.04f, pos.getZ() + 1.04f, COLOR_BLACK, 0.7f);
+        }
+
+        // 주황: 플레이어 발광 박스
         if (showPlayers) {
             synchronized (otherPlayerPositions) {
                 for (Vec3d p : otherPlayerPositions) {
@@ -573,28 +727,21 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             }
         }
 
-        // 수레 발광 박스 (하양)
+        // 하양: 수레 + 갑옷 거치대 발광 박스
         if (showRedstone) {
-            synchronized (minecartPositions) {
-                for (Vec3d p : minecartPositions) {
-                    drawFilledBox(boxBuf, mat, (float) p.x - 0.5f, (float) p.y - 0.4f, (float) p.z - 0.5f,
-                            (float) p.x + 0.5f, (float) p.y + 0.5f, (float) p.z + 0.5f, COLOR_WHITE, BOX_ALPHA);
+            synchronized (whiteEntityPositions) {
+                for (Vec3d p : whiteEntityPositions) {
+                    drawFilledBox(boxBuf, mat, (float) p.x - 0.45f, (float) p.y - 0.5f, (float) p.z - 0.45f,
+                            (float) p.x + 0.45f, (float) p.y + 1.0f, (float) p.z + 0.45f, COLOR_WHITE, BOX_ALPHA);
                 }
             }
         }
 
-        for (BlockPos pos : nearestRares) {
-            drawBlockBox(boxBuf, mat, pos, COLOR_RED);
-        }
-        for (BlockPos pos : nearestRedstones) {
-            drawBlockBox(boxBuf, mat, pos, COLOR_WHITE);
-        }
-        for (BlockPos pos : nearestChests) {
-            drawBlockBox(boxBuf, mat, pos, COLOR_PURPLE);
-        }
-        for (BlockPos pos : nearestAmethysts) {
-            drawBlockBox(boxBuf, mat, pos, COLOR_CYAN);
-        }
+        for (BlockPos pos : nearestRares) drawBlockBox(boxBuf, mat, pos, COLOR_RED);
+        for (BlockPos pos : nearestRedstones) drawBlockBox(boxBuf, mat, pos, COLOR_WHITE);
+        for (BlockPos pos : nearestChests) drawBlockBox(boxBuf, mat, pos, COLOR_PURPLE);
+        for (BlockPos pos : nearestAmethysts) drawBlockBox(boxBuf, mat, pos, COLOR_CYAN);
+
         for (Vec3d p : yellowPoints) {
             drawFilledBox(boxBuf, mat, (float) p.x - 0.4f, (float) p.y - 0.4f, (float) p.z - 0.4f,
                     (float) p.x + 0.4f, (float) p.y + 0.4f, (float) p.z + 0.4f, COLOR_YELLOW, BOX_ALPHA);
@@ -616,13 +763,26 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             float minZ = ChunkPos.getPackedZ(key) << 4;
             float maxX = minX + 16;
             float maxZ = minZ + 16;
-            drawLine(lineBuf, mat, minX, chunkY, minZ, maxX, chunkY, minZ, color, 0.9f);
-            drawLine(lineBuf, mat, maxX, chunkY, minZ, maxX, chunkY, maxZ, color, 0.9f);
-            drawLine(lineBuf, mat, maxX, chunkY, maxZ, minX, chunkY, maxZ, color, 0.9f);
-            drawLine(lineBuf, mat, minX, chunkY, maxZ, minX, chunkY, minZ, color, 0.9f);
+            drawLine(lineBuf, mat, minX, chunkY, minZ, maxX, chunkY, minZ, color, 0.92f);
+            drawLine(lineBuf, mat, maxX, chunkY, minZ, maxX, chunkY, maxZ, color, 0.92f);
+            drawLine(lineBuf, mat, maxX, chunkY, maxZ, minX, chunkY, maxZ, color, 0.92f);
+            drawLine(lineBuf, mat, minX, chunkY, maxZ, minX, chunkY, minZ, color, 0.92f);
         }
 
         if (showTracers) {
+            // 검정 안내선: 최적 지하 기지 / 죽은 좌표 / 구조물
+            if (showBestBase) {
+                for (Vec3d p : bestBaseCandidates.values()) {
+                    drawTracer(lineBuf, mat, tracerStart, p, COLOR_BLACK);
+                }
+            }
+            if (deathPos != null) {
+                drawTracer(lineBuf, mat, tracerStart, deathPos, COLOR_BLACK);
+            }
+            for (BlockPos pos : nearestStructures) {
+                drawTracer(lineBuf, mat, tracerStart, Vec3d.ofCenter(pos), COLOR_BLACK);
+            }
+
             if (showPlayers) {
                 synchronized (otherPlayerPositions) {
                     for (Vec3d p : otherPlayerPositions) {
@@ -631,8 +791,8 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 }
             }
             if (showRedstone) {
-                synchronized (minecartPositions) {
-                    for (Vec3d p : minecartPositions) {
+                synchronized (whiteEntityPositions) {
+                    for (Vec3d p : whiteEntityPositions) {
                         drawTracer(lineBuf, mat, tracerStart, p, COLOR_WHITE);
                     }
                 }
@@ -656,7 +816,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
 
     private static void drawTracer(VertexConsumer buf, Matrix4f mat, Vec3d start, Vec3d end, float[] color) {
         drawLine(buf, mat, (float) start.x, (float) start.y, (float) start.z,
-                (float) end.x, (float) end.y, (float) end.z, color, 0.88f);
+                (float) end.x, (float) end.y, (float) end.z, color, 0.92f);
     }
 
     private static List<BlockPos> collectNearest(Collection<List<BlockPos>> groups, Vec3d camPos, int limit) {
@@ -733,7 +893,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
     }
 
     /**
-     * J 키로 여는 기능 ON/OFF 및 관전 모드 메뉴 화면
+     * J 키로 여는 기능 ON/OFF, 최적 지하 기지 찾기, 관전 모드 메뉴 화면
      */
     public static class BaseFinderConfigScreen extends Screen {
         protected BaseFinderConfigScreen() {
@@ -747,13 +907,32 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         @Override
         protected void init() {
             int cx = this.width / 2;
-            int y = 42;
-            int w = 155;
+            int y = 34;
+            int w = 160;
             int h = 20;
             int gapX = 10;
             int leftX = cx - w - gapX / 2;
             int rightX = cx + gapX / 2;
+            int fullW = w * 2 + gapX;
 
+            // 최적의 지하 기지 찾기 버튼 (최상단 강조)
+            addDrawableChild(ButtonWidget.builder(toggleLabel("§8[검정] 최적의 지하 기지 찾기", showBestBase), b -> {
+                showBestBase = !showBestBase;
+                b.setMessage(toggleLabel("§8[검정] 최적의 지하 기지 찾기", showBestBase));
+            }).dimensions(leftX, y, fullW, 22).build());
+
+            y += 28;
+            addDrawableChild(ButtonWidget.builder(toggleLabel("§8[검정] 죽은 좌표 안내", showDeathPos), b -> {
+                showDeathPos = !showDeathPos;
+                b.setMessage(toggleLabel("§8[검정] 죽은 좌표 안내", showDeathPos));
+            }).dimensions(leftX, y, w, h).build());
+
+            addDrawableChild(ButtonWidget.builder(toggleLabel("§8[검정] 구조물 안내", showStructures), b -> {
+                showStructures = !showStructures;
+                b.setMessage(toggleLabel("§8[검정] 구조물 안내", showStructures));
+            }).dimensions(rightX, y, w, h).build());
+
+            y += 25;
             addDrawableChild(ButtonWidget.builder(toggleLabel("선(Tracer) 전체", showTracers), b -> {
                 showTracers = !showTracers;
                 b.setMessage(toggleLabel("선(Tracer) 전체", showTracers));
@@ -764,18 +943,18 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 b.setMessage(toggleLabel("§6주황 플레이어", showPlayers));
             }).dimensions(rightX, y, w, h).build());
 
-            y += 26;
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§c빨강 고대잔해/희귀", showRare), b -> {
+            y += 25;
+            addDrawableChild(ButtonWidget.builder(toggleLabel("§c빨강 희귀/다이아블록", showRare), b -> {
                 showRare = !showRare;
-                b.setMessage(toggleLabel("§c빨강 고대잔해/희귀", showRare));
+                b.setMessage(toggleLabel("§c빨강 희귀/다이아블록", showRare));
             }).dimensions(leftX, y, w, h).build());
 
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§f하양 레드스톤/수레", showRedstone), b -> {
+            addDrawableChild(ButtonWidget.builder(toggleLabel("§f하양 레드스톤/수레/거치대", showRedstone), b -> {
                 showRedstone = !showRedstone;
-                b.setMessage(toggleLabel("§f하양 레드스톤/수레", showRedstone));
+                b.setMessage(toggleLabel("§f하양 레드스톤/수레/거치대", showRedstone));
             }).dimensions(rightX, y, w, h).build());
 
-            y += 26;
+            y += 25;
             addDrawableChild(ButtonWidget.builder(toggleLabel("§d보라 상자/셜커", showChests), b -> {
                 showChests = !showChests;
                 b.setMessage(toggleLabel("§d보라 상자/셜커", showChests));
@@ -786,7 +965,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 b.setMessage(toggleLabel("§b파랑 자란 자수정", showAmethyst));
             }).dimensions(rightX, y, w, h).build());
 
-            y += 26;
+            y += 25;
             addDrawableChild(ButtonWidget.builder(toggleLabel("§e노랑 핵심 소리", showPrioritySounds), b -> {
                 showPrioritySounds = !showPrioritySounds;
                 b.setMessage(toggleLabel("§e노랑 핵심 소리", showPrioritySounds));
@@ -798,8 +977,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             }).dimensions(rightX, y, w, h).build());
 
             // 관전 모드 시작 버튼
-            y += 34;
-            int fullW = w * 2 + gapX;
+            y += 30;
             addDrawableChild(ButtonWidget.builder(
                     Text.literal("§b관전 모드 시작 (ESC 또는 K로 중단)"),
                     b -> {
@@ -810,7 +988,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             ).dimensions(leftX, y, fullW, 24).build());
 
             // 닫기 버튼
-            y += 30;
+            y += 28;
             addDrawableChild(ButtonWidget.builder(
                     Text.literal("닫기"),
                     b -> this.close()
@@ -820,7 +998,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         @Override
         public void render(DrawContext context, int mouseX, int mouseY, float delta) {
             super.render(context, mouseX, mouseY, delta);
-            context.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 18, 0xFFFFFFFF);
+            context.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 14, 0xFFFFFFFF);
         }
 
         @Override
