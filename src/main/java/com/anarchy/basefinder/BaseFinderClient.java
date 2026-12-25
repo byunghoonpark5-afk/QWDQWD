@@ -439,7 +439,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
 
         // 1. 주황색: 다른 플레이어 감지
         for (PlayerEntity other : world.getPlayers()) {
-            if (other == self || other == freecamEntity) continue;
+            if (other == self) continue;
             ChunkPos cp = other.getChunkPos();
             nextOrangeChunks.add(cp);
             nextOrangeTargets.add(new Vec3d(other.getX(), other.getY() + 0.9, other.getZ()));
