@@ -1,33 +1,49 @@
 package com.anarchy.basefinder;
 
+import com.mojang.blaze3d.systems.RenderSystem;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
-import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+import net.minecraft.block.BedBlock;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
-import net.minecraft.block.entity.*;
+import net.minecraft.block.ShulkerBoxBlock;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.widget.ButtonWidget;
-import net.minecraft.client.network.AbstractClientPlayerEntity;
 import net.minecraft.client.option.KeyBinding;
-import net.minecraft.client.render.*;
+import net.minecraft.client.render.BufferBuilder;
+import net.minecraft.client.render.BufferRenderer;
+import net.minecraft.client.render.BuiltBuffer;
+import net.minecraft.client.render.GameRenderer;
+import net.minecraft.client.render.Tessellator;
+import net.minecraft.client.render.VertexFormat;
+import net.minecraft.client.render.VertexFormats;
 import net.minecraft.client.sound.SoundInstance;
 import net.minecraft.client.sound.SoundInstanceListener;
 import net.minecraft.client.sound.WeightedSoundSet;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityType;
 import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.entity.decoration.ItemFrameEntity;
+import net.minecraft.entity.passive.AnimalEntity;
+import net.minecraft.entity.passive.VillagerEntity;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.entity.vehicle.AbstractMinecartEntity;
-import net.minecraft.registry.RegistryKey;
+import net.minecraft.sound.SoundEvents;
 import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.GlobalPos;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.ChunkSection;
@@ -35,236 +51,228 @@ import net.minecraft.world.chunk.WorldChunk;
 import org.joml.Matrix4f;
 import org.lwjgl.glfw.GLFW;
 
-import java.util.*;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
-/**
- * Anarchy BaseFinder (1.21.11 Fabric)
- * - 관전 모드 본체 완전 고정 (가상 카메라만 WASD/Space/Shift/Ctrl 이동, ESC/K 중단)
- * - ESP ON/OFF (3D 채움 박스 + 12모서리 와이어프레임으로 원거리 시인성 강화)
- * - X-Ray ON/OFF (다이아/에메랄드/고대잔해/금/철 광석 3D ESP)
- * - 감지 거리 조절 (12 / 16 / 24 / 32 청크)
- * - 검정: 최적의 지하 기지, 죽은 좌표, 구조물 | 주황: 플레이어 | 빨강: 희귀/다이아블록
- * - 하양: 레드스톤/수레/갑옷거치대 | 보라: 상자/셜커 | 파랑: 자란 자수정 | 노랑/초록: 소리
- */
 public class BaseFinderClient implements ClientModInitializer, SoundInstanceListener {
-    public static final int CHEST_THRESHOLD = 3;
-    public static final int BEST_BASE_CHEST_THRESHOLD = 5;
-    public static final int BEST_BASE_WHITE_THRESHOLD = 10;
-    public static final int GENERAL_SOUND_THRESHOLD = 12;
-    public static final int PRIORITY_SOUND_THRESHOLD = 5;
-    public static final long SOUND_WINDOW_MS = 45000L;
-    public static final float CHUNK_ALPHA = 0.32f;
-    public static final float BOX_ALPHA = 0.42f;
-    public static final int MAX_TARGETS_PER_TYPE = 32;
-    public static final int MAX_XRAY_ORES = 96;
 
-    // 색상 정의
-    private static final float[] COLOR_BLACK    = {0.06f, 0.06f, 0.08f};
-    private static final float[] COLOR_ORANGE   = {1.00f, 0.55f, 0.08f};
-    private static final float[] COLOR_RED      = {0.95f, 0.18f, 0.22f};
-    private static final float[] COLOR_WHITE    = {1.00f, 1.00f, 1.00f};
-    private static final float[] COLOR_PURPLE   = {0.66f, 0.33f, 0.97f};
-    private static final float[] COLOR_CYAN     = {0.13f, 0.83f, 0.93f};
-    private static final float[] COLOR_YELLOW   = {0.95f, 0.75f, 0.05f};
-    private static final float[] COLOR_GREEN    = {0.13f, 0.77f, 0.37f};
-    private static final float[] COLOR_XRAY_DIA = {0.20f, 0.95f, 1.00f};
-    private static final float[] COLOR_XRAY_EME = {0.15f, 1.00f, 0.42f};
-    private static final float[] COLOR_XRAY_GLD = {1.00f, 0.85f, 0.12f};
-    private static final float[] COLOR_XRAY_IRN = {0.92f, 0.78f, 0.65f};
+    // ===== 임계값 및 상수 =====
+    private static final int CHEST_THRESHOLD = 3;
+    private static final int GENERAL_SOUND_THRESHOLD = 12;
+    private static final int PRIORITY_SOUND_THRESHOLD = 5;
+    private static final long SOUND_WINDOW_MS = 45_000L;
+    private static final int HIGH_SCORE_THRESHOLD = 20;
+    private static final int MAX_TARGETS_PER_TYPE = 32;
+    private static final int SCAN_INTERVAL_TICKS = 20;
 
-    // J 메뉴 토글 설정
-    public static boolean enabled = true;
+    // ===== 검정색 단일 선택(라디오) 모드 =====
+    public static final int BLACK_MODE_OFF = 0;
+    public static final int BLACK_MODE_HIGH_SCORE = 1;
+    public static final int BLACK_MODE_BEST_BASE = 2;
+    public static final int BLACK_MODE_DEATH_POS = 3;
+    public static final int BLACK_MODE_STRUCTURES = 4;
+
+    // ===== 기능 토글 상태 =====
+    public static boolean modEnabled = true;
+    public static boolean showPurple = true;
+    public static boolean showGreen = true;
+    public static boolean showYellow = true;
+    public static boolean showBlue = true;
+    public static boolean showOrange = true;
+    public static boolean showRed = true;
+    public static boolean showWhite = true;
     public static boolean showEsp = true;
-    public static boolean showTracers = true;
-    public static boolean showXray = false;
-    public static int detectRadius = 24; // 12, 16, 24, 32 청크
+    public static int blackMode = BLACK_MODE_HIGH_SCORE;
+    public static int detectRadius = 24;
 
-    public static boolean showBestBase = false;
-    public static boolean showDeathPos = true;
-    public static boolean showStructures = true;
-    public static boolean showPlayers = true;
-    public static boolean showRare = true;
-    public static boolean showRedstone = true;
-    public static boolean showChests = true;
-    public static boolean showAmethyst = true;
-    public static boolean showPrioritySounds = true;
-    public static boolean showGeneralSounds = true;
+    // ===== 키 바인딩 =====
+    private static KeyBinding menuKey;
+    private static KeyBinding toggleKey;
 
-    // 관전(자유 카메라) 상태
+    // ===== 사운드 및 감지 데이터 =====
+    private static final Map<ChunkPos, Deque<Long>> generalSounds = new ConcurrentHashMap<>();
+    private static final Map<ChunkPos, Deque<Long>> prioritySounds = new ConcurrentHashMap<>();
+    private static final Map<ChunkPos, Vec3d> lastGeneralSoundPos = new ConcurrentHashMap<>();
+    private static final Map<ChunkPos, Vec3d> lastPrioritySoundPos = new ConcurrentHashMap<>();
+    private static final Map<ChunkPos, Integer> purpleChunks = new ConcurrentHashMap<>();
+    private static final Set<ChunkPos> blueChunks = ConcurrentHashMap.newKeySet();
+    private static final Set<ChunkPos> orangeChunks = ConcurrentHashMap.newKeySet();
+    private static final Set<ChunkPos> redChunks = ConcurrentHashMap.newKeySet();
+    private static final Set<ChunkPos> whiteChunks = ConcurrentHashMap.newKeySet();
+
+    private static volatile List<Vec3d> purpleTargets = new ArrayList<>();
+    private static volatile List<Vec3d> blueTargets = new ArrayList<>();
+    private static volatile List<Vec3d> orangeTargets = new ArrayList<>();
+    private static volatile List<Vec3d> redTargets = new ArrayList<>();
+    private static volatile List<Vec3d> whiteTargets = new ArrayList<>();
+    private static volatile List<Vec3d> blackTargets = new ArrayList<>();
+    private static volatile Set<ChunkPos> blackChunks = ConcurrentHashMap.newKeySet();
+    private static final Set<ChunkPos> alertedHighScoreChunks = ConcurrentHashMap.newKeySet();
+
+    // ===== 죽은 좌표 자체 기록 (서버 동기화 보조) =====
+    private static Vec3d lastClientDeathPos = null;
+    private static String lastClientDeathDim = null;
+    private static boolean wasPlayerAlive = true;
+
+    // ===== 관전 모드(Freecam) 상태 =====
     public static boolean freecamActive = false;
     private static ArmorStandEntity freecamEntity = null;
+    private static double freecamX, freecamY, freecamZ;
+    private static float freecamYaw, freecamPitch;
+    private static final double FREECAM_SPEED = 0.65;
 
-    // 죽은 좌표 클라이언트 백업 추적
-    private static Vec3d manualDeathPos = null;
-    private static RegistryKey<World> manualDeathDim = null;
-    private static boolean wasDeadLastTick = false;
-
-    private static boolean listenerRegistered = false;
-    private static KeyBinding toggleKey;
-    private static KeyBinding menuKey;
-
-    private static final Set<Block> REDSTONE_BLOCKS = Set.of(
-            Blocks.REDSTONE_WIRE, Blocks.REDSTONE_BLOCK,
-            Blocks.REDSTONE_TORCH, Blocks.REDSTONE_WALL_TORCH,
-            Blocks.REPEATER, Blocks.COMPARATOR,
-            Blocks.PISTON, Blocks.STICKY_PISTON,
-            Blocks.OBSERVER, Blocks.HOPPER,
-            Blocks.DROPPER, Blocks.DISPENSER,
-            Blocks.REDSTONE_LAMP, Blocks.TARGET,
-            Blocks.SCULK_SENSOR, Blocks.CALIBRATED_SCULK_SENSOR,
-            Blocks.CRAFTER,
-            Blocks.RAIL, Blocks.POWERED_RAIL, Blocks.DETECTOR_RAIL, Blocks.ACTIVATOR_RAIL
-    );
-
-    private static final Set<Block> RARE_BLOCKS = Set.of(
-            Blocks.ANCIENT_DEBRIS,
-            Blocks.DEEPSLATE_EMERALD_ORE,
-            Blocks.DEEPSLATE_COAL_ORE,
-            Blocks.RESPAWN_ANCHOR,
-            Blocks.DIAMOND_BLOCK
-    );
-
-    private static final Set<Block> STRUCTURE_BLOCKS = Set.of(
-            Blocks.SPAWNER,
-            Blocks.TRIAL_SPAWNER,
-            Blocks.VAULT,
-            Blocks.END_PORTAL_FRAME,
-            Blocks.SCULK_SHRIEKER,
-            Blocks.BELL
-    );
-
-    private static final Set<Block> XRAY_BLOCKS = Set.of(
-            Blocks.DIAMOND_ORE, Blocks.DEEPSLATE_DIAMOND_ORE,
-            Blocks.EMERALD_ORE, Blocks.DEEPSLATE_EMERALD_ORE,
-            Blocks.GOLD_ORE, Blocks.DEEPSLATE_GOLD_ORE, Blocks.NETHER_GOLD_ORE,
-            Blocks.IRON_ORE, Blocks.DEEPSLATE_IRON_ORE,
-            Blocks.ANCIENT_DEBRIS
-    );
-
-    private record OreTarget(BlockPos pos, float[] color) {}
-
-    // 소리 추적
-    private static final Map<Long, Deque<Long>> generalSoundMap = new ConcurrentHashMap<>();
-    private static final Map<Long, Deque<Long>> prioritySoundMap = new ConcurrentHashMap<>();
-    private static final Map<Long, Vec3d> lastGeneralSoundPos = new ConcurrentHashMap<>();
-    private static final Map<Long, Vec3d> lastPrioritySoundPos = new ConcurrentHashMap<>();
-
-    // 블록/엔티티 추적
-    private static final Map<Long, List<BlockPos>> chestPositionsByChunk = new ConcurrentHashMap<>();
-    private static final Map<Long, List<BlockPos>> amethystPositionsByChunk = new ConcurrentHashMap<>();
-    private static final Map<Long, List<BlockPos>> redstonePositionsByChunk = new ConcurrentHashMap<>();
-    private static final Map<Long, List<BlockPos>> rarePositionsByChunk = new ConcurrentHashMap<>();
-    private static final Map<Long, List<BlockPos>> structurePositionsByChunk = new ConcurrentHashMap<>();
-    private static final Map<Long, List<OreTarget>> xrayOresByChunk = new ConcurrentHashMap<>();
-    private static final Set<Long> scannedBlockChunks = ConcurrentHashMap.newKeySet();
-
-    private static final Set<Long> playerChunkSet = ConcurrentHashMap.newKeySet();
-    private static final List<Vec3d> otherPlayerPositions = Collections.synchronizedList(new ArrayList<>());
-    private static final Map<Long, Integer> whiteEntityCountByChunk = new ConcurrentHashMap<>();
-    private static final List<Vec3d> whiteEntityPositions = Collections.synchronizedList(new ArrayList<>());
-    private static final Map<Long, Vec3d> bestBaseCandidates = new ConcurrentHashMap<>();
+    // ===== 내부 상태 =====
+    private static boolean soundListenerRegistered = false;
+    private static int tickCounter = 0;
+    private static String lastWorldKey = "";
 
     @Override
     public void onInitializeClient() {
-        toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                "key.basefinder.toggle",
-                InputUtil.Type.KEYSYM,
-                GLFW.GLFW_KEY_K,
-                KeyBinding.Category.MISC
-        ));
-
         menuKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                "key.basefinder.menu",
-                InputUtil.Type.KEYSYM,
-                GLFW.GLFW_KEY_J,
-                KeyBinding.Category.MISC
+            "key.basefinder.menu",
+            InputUtil.Type.KEYSYM,
+            GLFW.GLFW_KEY_J,
+            "category.basefinder.main"
         ));
 
-        // 틱 시작 직전에 본체 이동 키 입력을 차단하여 관전 중 본체가 절대 움직이지 않게 고정
+        toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+            "key.basefinder.toggle",
+            InputUtil.Type.KEYSYM,
+            GLFW.GLFW_KEY_K,
+            "category.basefinder.main"
+        ));
+
+        // 틱 시작: 관전 중 본체 입력 완전 차단
         ClientTickEvents.START_CLIENT_TICK.register(client -> {
             if (freecamActive && client.player != null) {
-                releasePlayerMovementKeys(client);
-                client.player.setVelocity(Vec3d.ZERO);
+                suppressPlayerMovement(client);
             }
         });
 
+        // 틱 끝: 키 처리, 관전 카메라 이동, 청크 스캔
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if (!listenerRegistered && client.getSoundManager() != null) {
-                client.getSoundManager().registerListener(this);
-                listenerRegistered = true;
-            }
-
-            if (client.world == null || client.player == null) {
-                if (freecamActive) stopFreecam(client);
-                wasDeadLastTick = false;
+            if (client.player == null || client.world == null) {
+                if (freecamActive) {
+                    stopFreecam(client, false);
+                }
                 return;
             }
 
-            // 죽은 좌표 자동 기록
-            boolean deadNow = client.player.isDead() || client.player.getHealth() <= 0.0f;
-            if (deadNow && !wasDeadLastTick) {
-                manualDeathPos = new Vec3d(client.player.getX(), client.player.getY() + 0.5, client.player.getZ());
-                manualDeathDim = client.world.getRegistryKey();
-            }
-            wasDeadLastTick = deadNow;
-
-            // J 키: 설정 GUI 열기
-            while (menuKey.wasPressed()) {
-                if (freecamActive) stopFreecam(client);
-                client.setScreen(new BaseFinderConfigScreen());
+            if (!soundListenerRegistered) {
+                client.getSoundManager().registerListener(this);
+                soundListenerRegistered = true;
             }
 
-            // K 키: 관전 중이면 관전 중단, 평소에는 전체 탐지기 ON/OFF
+            String currentDim = client.world.getRegistryKey().getValue().toString();
+            if (!currentDim.equals(lastWorldKey)) {
+                lastWorldKey = currentDim;
+                clearAllData();
+                if (freecamActive) {
+                    stopFreecam(client, false);
+                }
+            }
+
+            // 사망 좌표 추적
+            boolean alive = client.player.isAlive();
+            if (wasPlayerAlive && !alive) {
+                lastClientDeathPos = new Vec3d(client.player.getX(), client.player.getY() + 0.5, client.player.getZ());
+                lastClientDeathDim = currentDim;
+            }
+            wasPlayerAlive = alive;
+
+            // K 키 처리: 관전 중이면 관전 종료, 아니면 모드 ON/OFF
             while (toggleKey.wasPressed()) {
                 if (freecamActive) {
-                    stopFreecam(client);
+                    stopFreecam(client, true);
                 } else {
-                    enabled = !enabled;
+                    modEnabled = !modEnabled;
                     client.player.sendMessage(
-                            Text.literal("§d[BaseFinder] §f" + (enabled ? "§a활성화됨" : "§c비활성화됨")),
-                            true
+                        Text.literal(modEnabled ? "§a[BaseFinder] 켜짐" : "§c[BaseFinder] 꺼짐"),
+                        true
                     );
                 }
             }
 
-            // 관전 모드 틱 처리 (ESC 등으로 화면이 열리면 자동 중단)
+            // J 키 처리: 설정 메뉴 열기
+            while (menuKey.wasPressed()) {
+                if (freecamActive) {
+                    stopFreecam(client, false);
+                }
+                client.setScreen(new BaseFinderConfigScreen(client.currentScreen));
+            }
+
+            // 관전 모드 업데이트
             if (freecamActive) {
                 if (client.currentScreen != null) {
-                    stopFreecam(client);
+                    stopFreecam(client, true);
                 } else {
                     tickFreecam(client);
                 }
             }
 
-            if (enabled) {
-                long time = client.world.getTime();
-                if (time % 5 == 0) {
-                    scanEntities(client);
-                }
-                if (time % 10 == 0) {
-                    scanChests(client);
-                    pruneOldSounds(System.currentTimeMillis());
-                    recomputeBestBases(client);
-                }
-                if (time % 10 == 0) {
-                    scanSpecialBlocks(client);
-                }
+            // 주기적 청크 스캔
+            tickCounter++;
+            if (modEnabled && tickCounter % SCAN_INTERVAL_TICKS == 0) {
+                scanLoadedChunks(client);
             }
         });
 
-        WorldRenderEvents.AFTER_ENTITIES.register(context -> {
-            if (!enabled) return;
-            MinecraftClient client = MinecraftClient.getInstance();
-            if (client.world == null || client.player == null) return;
-            MatrixStack matrices = context.matrices();
-            if (matrices == null) return;
-            Vec3d camPos = context.worldState().cameraRenderState.pos;
-            renderAll(matrices, camPos, client);
-        });
+        // 월드 렌더링 (물/유리 뒤에서도 가려지지 않도록 WorldRenderEvents.LAST 사용)
+        WorldRenderEvents.LAST.register(this::onWorldRender);
     }
 
-    private static void releasePlayerMovementKeys(MinecraftClient client) {
+    // ===== 관전 모드(Freecam) =====
+    public static void startFreecam(MinecraftClient client) {
+        if (client.player == null || client.world == null) return;
+        freecamX = client.player.getX();
+        freecamY = client.player.getY();
+        freecamZ = client.player.getZ();
+        freecamYaw = client.player.getYaw();
+        freecamPitch = client.player.getPitch();
+
+        freecamEntity = new ArmorStandEntity(EntityType.ARMOR_STAND, client.world);
+        freecamEntity.setInvisible(true);
+        freecamEntity.setNoGravity(true);
+        freecamEntity.noClip = true;
+        freecamEntity.setPosition(freecamX, freecamY, freecamZ);
+        freecamEntity.setYaw(freecamYaw);
+        freecamEntity.setPitch(freecamPitch);
+        freecamEntity.setHeadYaw(freecamYaw);
+        freecamEntity.resetPosition();
+        freecamEntity.prevX = freecamX;
+        freecamEntity.prevY = freecamY;
+        freecamEntity.prevZ = freecamZ;
+        freecamEntity.prevYaw = freecamYaw;
+        freecamEntity.prevPitch = freecamPitch;
+        freecamEntity.prevHeadYaw = freecamYaw;
+
+        freecamActive = true;
+        client.setCameraEntity(freecamEntity);
+        suppressPlayerMovement(client);
+        client.player.sendMessage(Text.literal("§b[관전 모드] 켜짐 (WASD/스페이스/시프트 이동, Ctrl 가속, K 또는 ESC 종료)"), true);
+    }
+
+    public static void stopFreecam(MinecraftClient client, boolean notify) {
+        freecamActive = false;
+        if (client.player != null) {
+            client.setCameraEntity(client.player);
+            if (notify) {
+                client.player.sendMessage(Text.literal("§e[관전 모드] 종료됨"), true);
+            }
+        }
+        freecamEntity = null;
+    }
+
+    private static void suppressPlayerMovement(MinecraftClient client) {
         client.options.forwardKey.setPressed(false);
         client.options.backKey.setPressed(false);
         client.options.leftKey.setPressed(false);
@@ -272,893 +280,849 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         client.options.jumpKey.setPressed(false);
         client.options.sneakKey.setPressed(false);
         client.options.sprintKey.setPressed(false);
-    }
-
-    public static void startFreecam(MinecraftClient client) {
-        if (client.world == null || client.player == null) return;
-        releasePlayerMovementKeys(client);
-        client.player.setVelocity(Vec3d.ZERO);
-
-        double startX = client.player.getX();
-        double startY = client.player.getY() + 0.5;
-        double startZ = client.player.getZ();
-        float yaw = client.player.getYaw();
-        float pitch = client.player.getPitch();
-
-        freecamEntity = new ArmorStandEntity(client.world, startX, startY, startZ);
-        freecamEntity.setInvisible(true);
-        freecamEntity.setNoGravity(true);
-        freecamEntity.noClip = true;
-        freecamEntity.setPosition(startX, startY, startZ);
-        freecamEntity.setYaw(yaw);
-        freecamEntity.setPitch(pitch);
-        freecamEntity.setHeadYaw(yaw);
-        freecamEntity.resetPosition();
-        freecamEntity.lastX = startX;
-        freecamEntity.lastY = startY;
-        freecamEntity.lastZ = startZ;
-        freecamEntity.lastYaw = yaw;
-        freecamEntity.lastPitch = pitch;
-
-        client.setCameraEntity(freecamEntity);
-        freecamActive = true;
-        client.player.sendMessage(
-                Text.literal("§b[관전 모드] §f본체 고정됨 | WASD/Space/Shift 이동 | §eESC 또는 K 중단"),
-                true
-        );
-    }
-
-    public static void stopFreecam(MinecraftClient client) {
-        freecamActive = false;
         if (client.player != null) {
-            releasePlayerMovementKeys(client);
-            client.setCameraEntity(client.player);
-            client.player.sendMessage(Text.literal("§b[관전 모드] §c중단됨"), true);
+            client.player.setSprinting(false);
+            client.player.setVelocity(Vec3d.ZERO);
         }
-        freecamEntity = null;
     }
 
     private static void tickFreecam(MinecraftClient client) {
         if (freecamEntity == null || client.player == null) {
-            stopFreecam(client);
+            stopFreecam(client, false);
             return;
         }
 
-        // 본체 이동 차단 유지
-        releasePlayerMovementKeys(client);
-        client.player.setVelocity(Vec3d.ZERO);
+        suppressPlayerMovement(client);
 
-        // 보간 기준 좌표 업데이트 (깜박임 방지)
-        freecamEntity.lastX = freecamEntity.getX();
-        freecamEntity.lastY = freecamEntity.getY();
-        freecamEntity.lastZ = freecamEntity.getZ();
-        freecamEntity.lastYaw = freecamEntity.getYaw();
-        freecamEntity.lastPitch = freecamEntity.getPitch();
+        // 마우스 시선은 플레이어 회전을 따라가되 본체는 고정
+        freecamYaw = client.player.getYaw();
+        freecamPitch = client.player.getPitch();
 
-        float yaw = client.player.getYaw();
-        float pitch = client.player.getPitch();
-        Vec3d forward = Vec3d.fromPolar(pitch, yaw).normalize();
-        Vec3d right = Vec3d.fromPolar(0f, yaw + 90f).normalize();
+        long win = client.getWindow().getHandle();
+        boolean forward = InputUtil.isKeyPressed(win, GLFW.GLFW_KEY_W);
+        boolean back = InputUtil.isKeyPressed(win, GLFW.GLFW_KEY_S);
+        boolean left = InputUtil.isKeyPressed(win, GLFW.GLFW_KEY_A);
+        boolean right = InputUtil.isKeyPressed(win, GLFW.GLFW_KEY_D);
+        boolean up = InputUtil.isKeyPressed(win, GLFW.GLFW_KEY_SPACE);
+        boolean down = InputUtil.isKeyPressed(win, GLFW.GLFW_KEY_LEFT_SHIFT);
+        boolean boost = InputUtil.isKeyPressed(win, GLFW.GLFW_KEY_LEFT_CONTROL);
 
-        // 실제 키보드 물리 입력만 읽어 가상 카메라만 이동
-        boolean w = InputUtil.isKeyPressed(client.getWindow(), GLFW.GLFW_KEY_W);
-        boolean s = InputUtil.isKeyPressed(client.getWindow(), GLFW.GLFW_KEY_S);
-        boolean a = InputUtil.isKeyPressed(client.getWindow(), GLFW.GLFW_KEY_A);
-        boolean d = InputUtil.isKeyPressed(client.getWindow(), GLFW.GLFW_KEY_D);
-        boolean up = InputUtil.isKeyPressed(client.getWindow(), GLFW.GLFW_KEY_SPACE);
-        boolean down = InputUtil.isKeyPressed(client.getWindow(), GLFW.GLFW_KEY_LEFT_SHIFT);
-        boolean fast = InputUtil.isKeyPressed(client.getWindow(), GLFW.GLFW_KEY_LEFT_CONTROL);
+        double speed = boost ? FREECAM_SPEED * 2.5 : FREECAM_SPEED;
+        float yawRad = (float) Math.toRadians(freecamYaw);
+        double forwardX = -Math.sin(yawRad);
+        double forwardZ = Math.cos(yawRad);
+        double rightX = -Math.cos(yawRad);
+        double rightZ = -Math.sin(yawRad);
 
-        double speed = fast ? 1.6 : 0.75;
-        Vec3d move = Vec3d.ZERO;
+        double dx = 0, dy = 0, dz = 0;
+        if (forward) { dx += forwardX; dz += forwardZ; }
+        if (back)    { dx -= forwardX; dz -= forwardZ; }
+        if (right)   { dx += rightX;   dz += rightZ;   }
+        if (left)    { dx -= rightX;   dz -= rightZ;   }
+        if (up)      { dy += 1.0; }
+        if (down)    { dy -= 1.0; }
 
-        if (w) move = move.add(forward);
-        if (s) move = move.subtract(forward);
-        if (d) move = move.add(right);
-        if (a) move = move.subtract(right);
-        if (up) move = move.add(0, 1, 0);
-        if (down) move = move.add(0, -1, 0);
-
-        if (move.lengthSquared() > 0.0001) {
-            move = move.normalize().multiply(speed);
+        double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (len > 0.0001) {
+            freecamX += (dx / len) * speed;
+            freecamY += (dy / len) * speed;
+            freecamZ += (dz / len) * speed;
         }
 
-        freecamEntity.setPosition(
-                freecamEntity.getX() + move.x,
-                freecamEntity.getY() + move.y,
-                freecamEntity.getZ() + move.z
-        );
-        freecamEntity.setYaw(yaw);
-        freecamEntity.setPitch(pitch);
-        freecamEntity.setHeadYaw(yaw);
+        // 깜박임 방지: 이전 프레임 좌표/회전을 정확히 기록한 뒤 새 좌표 설정
+        freecamEntity.prevX = freecamEntity.getX();
+        freecamEntity.prevY = freecamEntity.getY();
+        freecamEntity.prevZ = freecamEntity.getZ();
+        freecamEntity.prevYaw = freecamEntity.getYaw();
+        freecamEntity.prevPitch = freecamEntity.getPitch();
+        freecamEntity.prevHeadYaw = freecamEntity.headYaw;
+
+        freecamEntity.setPosition(freecamX, freecamY, freecamZ);
+        freecamEntity.setYaw(freecamYaw);
+        freecamEntity.setPitch(freecamPitch);
+        freecamEntity.setHeadYaw(freecamYaw);
+
+        if (client.getCameraEntity() != freecamEntity) {
+            client.setCameraEntity(freecamEntity);
+        }
     }
 
+    // ===== 사운드 감지 (초록 / 노랑) =====
     @Override
     public void onSoundPlayed(SoundInstance sound, WeightedSoundSet soundSet, float range) {
-        if (!enabled || sound == null || sound.getId() == null) return;
-        handleSound(sound.getId().getPath(), sound.getX(), sound.getY(), sound.getZ());
-    }
-
-    private static void handleSound(String soundId, double x, double y, double z) {
-        if (!enabled || soundId == null) return;
-        String id = soundId.toLowerCase(Locale.ROOT);
-
-        boolean isStep = id.endsWith(".step") || id.contains("step.");
-
-        // 내 발소리 무시 (플레이어 반경 3.5블록 이내)
+        if (!modEnabled || sound == null) return;
         MinecraftClient client = MinecraftClient.getInstance();
-        if (isStep && client.player != null) {
-            double dx = x - client.player.getX();
-            double dz = z - client.player.getZ();
-            double dy = Math.abs(y - client.player.getY());
-            if ((dx * dx + dz * dz) < 12.25 && dy < 3.0) {
-                return;
+        if (client.player == null || client.world == null) return;
+
+        Identifier id = sound.getId();
+        if (id == null) return;
+        String path = id.getPath();
+
+        double sx = sound.getX();
+        double sy = sound.getY();
+        double sz = sound.getZ();
+        ChunkPos cp = new ChunkPos(BlockPos.ofFloored(sx, sy, sz));
+        long now = System.currentTimeMillis();
+
+        boolean isFootstep = path.contains(".step") || path.contains("footstep");
+        if (isFootstep) {
+            double hDistSq = Math.pow(sx - client.player.getX(), 2) + Math.pow(sz - client.player.getZ(), 2);
+            double vDist = Math.abs(sy - client.player.getY());
+            if (hDistSq <= 3.5 * 3.5 && vDist <= 3.0) {
+                return; // 본인 발소리 제외
             }
         }
 
-        boolean isPriority = isStep
-                || id.contains("piston")
-                || id.contains("chest")
-                || id.contains("barrel")
-                || id.contains("shulker_box");
-
-        boolean isTrackedBlockOrStep = isPriority
-                || id.startsWith("block.")
-                || id.contains(".break")
-                || id.contains(".place")
-                || id.contains(".hit")
-                || id.contains("door")
-                || id.contains("trapdoor")
-                || id.contains("lever")
-                || id.contains("button");
-
-        if (!isTrackedBlockOrStep) return;
-
-        int chunkX = ((int) Math.floor(x)) >> 4;
-        int chunkZ = ((int) Math.floor(z)) >> 4;
-        long key = ChunkPos.toLong(chunkX, chunkZ);
-        long now = System.currentTimeMillis();
-        Vec3d pos = new Vec3d(x, y, z);
-
-        generalSoundMap.computeIfAbsent(key, k -> new ArrayDeque<>()).addLast(now);
-        lastGeneralSoundPos.put(key, pos);
+        boolean isPriority = isFootstep
+            || path.contains("chest")
+            || path.contains("barrel")
+            || path.contains("shulker_box")
+            || path.contains("piston");
 
         if (isPriority) {
-            prioritySoundMap.computeIfAbsent(key, k -> new ArrayDeque<>()).addLast(now);
-            lastPrioritySoundPos.put(key, pos);
+            addSoundSample(prioritySounds, cp, now);
+            lastPrioritySoundPos.put(cp, new Vec3d(sx, sy, sz));
+        } else {
+            addSoundSample(generalSounds, cp, now);
+            lastGeneralSoundPos.put(cp, new Vec3d(sx, sy, sz));
         }
     }
 
-    private static void scanEntities(MinecraftClient client) {
-        playerChunkSet.clear();
-        otherPlayerPositions.clear();
-        whiteEntityCountByChunk.clear();
-        whiteEntityPositions.clear();
+    private static void addSoundSample(Map<ChunkPos, Deque<Long>> map, ChunkPos cp, long now) {
+        Deque<Long> q = map.computeIfAbsent(cp, k -> new ArrayDeque<>());
+        synchronized (q) {
+            q.addLast(now);
+            while (!q.isEmpty() && now - q.peekFirst() > SOUND_WINDOW_MS) {
+                q.pollFirst();
+            }
+        }
+    }
 
-        for (AbstractClientPlayerEntity p : client.world.getPlayers()) {
-            if (p == client.player) continue;
-            Vec3d pos = new Vec3d(p.getX(), p.getY() + 1.0, p.getZ());
-            otherPlayerPositions.add(pos);
-            int cx = ((int) Math.floor(p.getX())) >> 4;
-            int cz = ((int) Math.floor(p.getZ())) >> 4;
-            playerChunkSet.add(ChunkPos.toLong(cx, cz));
+    private static int countRecentSounds(Map<ChunkPos, Deque<Long>> map, ChunkPos cp, long now) {
+        Deque<Long> q = map.get(cp);
+        if (q == null) return 0;
+        synchronized (q) {
+            while (!q.isEmpty() && now - q.peekFirst() > SOUND_WINDOW_MS) {
+                q.pollFirst();
+            }
+            return q.size();
+        }
+    }
+
+    // ===== 청크 & 엔티티 스캔 (ChunkSection 최적화 적용) =====
+    private static void scanLoadedChunks(MinecraftClient client) {
+        World world = client.world;
+        PlayerEntity self = client.player;
+        if (world == null || self == null) return;
+
+        Entity refEntity = (freecamActive && freecamEntity != null) ? freecamEntity : self;
+        Vec3d refPos = new Vec3d(refEntity.getX(), refEntity.getY(), refEntity.getZ());
+        ChunkPos center = new ChunkPos(refEntity.getBlockPos());
+
+        int radius = Math.min(detectRadius, client.options.getViewDistance().getValue() + 2);
+        int minY = world.getBottomY();
+        int maxY = minY + world.getHeight() - 1;
+
+        Map<ChunkPos, Integer> nextPurpleChunks = new ConcurrentHashMap<>();
+        Set<ChunkPos> nextBlueChunks = ConcurrentHashMap.newKeySet();
+        Set<ChunkPos> nextOrangeChunks = ConcurrentHashMap.newKeySet();
+        Set<ChunkPos> nextRedChunks = ConcurrentHashMap.newKeySet();
+        Set<ChunkPos> nextWhiteChunks = ConcurrentHashMap.newKeySet();
+        Set<ChunkPos> nextBlackChunks = ConcurrentHashMap.newKeySet();
+
+        List<Vec3d> nextPurpleTargets = new ArrayList<>();
+        List<Vec3d> nextBlueTargets = new ArrayList<>();
+        List<Vec3d> nextOrangeTargets = new ArrayList<>();
+        List<Vec3d> nextRedTargets = new ArrayList<>();
+        List<Vec3d> nextWhiteTargets = new ArrayList<>();
+        List<Vec3d> nextBlackTargets = new ArrayList<>();
+
+        // 1. 주황색: 다른 플레이어 감지
+        for (PlayerEntity other : world.getPlayers()) {
+            if (other == self || other == freecamEntity) continue;
+            ChunkPos cp = other.getChunkPos();
+            nextOrangeChunks.add(cp);
+            nextOrangeTargets.add(new Vec3d(other.getX(), other.getY() + 0.9, other.getZ()));
         }
 
-        for (Entity e : client.world.getEntities()) {
-            if (e == freecamEntity) continue;
+        // 2. 엔티티 스캔 (마인카트, 갑옷 거치대, 농장/기지 엔티티)
+        Map<ChunkPos, Integer> whiteEntityCount = new ConcurrentHashMap<>();
+        Map<ChunkPos, Integer> undergroundWhiteEntityCount = new ConcurrentHashMap<>();
+        Map<ChunkPos, Integer> farmEntityCount = new ConcurrentHashMap<>();
+        Map<ChunkPos, Vec3d> chunkAnchorPos = new ConcurrentHashMap<>();
+
+        Box scanBox = new Box(
+            (center.x - radius) * 16.0, minY, (center.z - radius) * 16.0,
+            (center.x + radius + 1) * 16.0, maxY + 1.0, (center.z + radius + 1) * 16.0
+        );
+        List<Entity> entities = world.getEntitiesByClass(Entity.class, scanBox, e -> e != self && e != freecamEntity);
+        for (Entity e : entities) {
+            ChunkPos cp = e.getChunkPos();
+            Vec3d ep = new Vec3d(e.getX(), e.getY() + 0.5, e.getZ());
             if (e instanceof AbstractMinecartEntity || e instanceof ArmorStandEntity) {
-                Vec3d pos = new Vec3d(e.getX(), e.getY() + 0.5, e.getZ());
-                whiteEntityPositions.add(pos);
-                int cx = ((int) Math.floor(e.getX())) >> 4;
-                int cz = ((int) Math.floor(e.getZ())) >> 4;
-                long key = ChunkPos.toLong(cx, cz);
-                whiteEntityCountByChunk.merge(key, 1, Integer::sum);
+                nextWhiteChunks.add(cp);
+                nextWhiteTargets.add(ep);
+                whiteEntityCount.merge(cp, 1, Integer::sum);
+                if (!world.isSkyVisible(e.getBlockPos().up())) {
+                    undergroundWhiteEntityCount.merge(cp, 1, Integer::sum);
+                }
+                chunkAnchorPos.putIfAbsent(cp, ep);
+            } else if (e instanceof VillagerEntity || e instanceof ItemFrameEntity || e instanceof AnimalEntity) {
+                farmEntityCount.merge(cp, 1, Integer::sum);
+                chunkAnchorPos.putIfAbsent(cp, ep);
             }
         }
-    }
 
-    private static void scanChests(MinecraftClient client) {
-        Entity center = freecamActive && freecamEntity != null ? freecamEntity : client.player;
-        int centerCx = ((int) Math.floor(center.getX())) >> 4;
-        int centerCz = ((int) Math.floor(center.getZ())) >> 4;
-        int radius = detectRadius;
-
-        Set<Long> loadedKeys = new HashSet<>();
+        // 3. 로드된 청크 블록 스캔 (빈 공기 섹션 건너뛰어 렉 최소화)
+        BlockPos.Mutable mpos = new BlockPos.Mutable();
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
-                int cx = centerCx + dx;
-                int cz = centerCz + dz;
-                WorldChunk chunk = client.world.getChunkManager().getWorldChunk(cx, cz);
-                if (chunk == null) continue;
-                long key = chunk.getPos().toLong();
-                loadedKeys.add(key);
-
-                List<BlockPos> found = new ArrayList<>();
-                for (BlockEntity be : chunk.getBlockEntities().values()) {
-                    if (be instanceof ChestBlockEntity
-                            || be instanceof TrappedChestBlockEntity
-                            || be instanceof BarrelBlockEntity
-                            || be instanceof ShulkerBoxBlockEntity) {
-                        found.add(be.getPos());
-                    }
-                }
-                if (!found.isEmpty()) {
-                    chestPositionsByChunk.put(key, found);
-                } else {
-                    chestPositionsByChunk.remove(key);
-                }
-            }
-        }
-        chestPositionsByChunk.keySet().retainAll(loadedKeys);
-    }
-
-    private static float[] getOreColor(Block b) {
-        if (b == Blocks.DIAMOND_ORE || b == Blocks.DEEPSLATE_DIAMOND_ORE) return COLOR_XRAY_DIA;
-        if (b == Blocks.EMERALD_ORE || b == Blocks.DEEPSLATE_EMERALD_ORE) return COLOR_XRAY_EME;
-        if (b == Blocks.GOLD_ORE || b == Blocks.DEEPSLATE_GOLD_ORE || b == Blocks.NETHER_GOLD_ORE) return COLOR_XRAY_GLD;
-        if (b == Blocks.ANCIENT_DEBRIS) return COLOR_RED;
-        return COLOR_XRAY_IRN;
-    }
-
-    private static void scanSpecialBlocks(MinecraftClient client) {
-        Entity center = freecamActive && freecamEntity != null ? freecamEntity : client.player;
-        int centerCx = ((int) Math.floor(center.getX())) >> 4;
-        int centerCz = ((int) Math.floor(center.getZ())) >> 4;
-        int radius = detectRadius;
-
-        Set<Long> loadedKeys = new HashSet<>();
-        int scannedThisTick = 0;
-
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dz = -radius; dz <= radius; dz++) {
-                int cx = centerCx + dx;
-                int cz = centerCz + dz;
-                long key = ChunkPos.toLong(cx, cz);
-                loadedKeys.add(key);
-
-                if (scannedBlockChunks.contains(key)) continue;
-                if (scannedThisTick >= 16) continue;
-
+                int cx = center.x + dx;
+                int cz = center.z + dz;
                 WorldChunk chunk = client.world.getChunkManager().getWorldChunk(cx, cz);
                 if (chunk == null) continue;
 
-                scannedThisTick++;
-                scannedBlockChunks.add(key);
+                ChunkPos cp = chunk.getPos();
+                int chestCount = 0;
+                int undergroundChestCount = 0;
+                int whiteCount = whiteEntityCount.getOrDefault(cp, 0);
+                int undergroundWhiteCount = undergroundWhiteEntityCount.getOrDefault(cp, 0);
+                int highValCount = 0;
+                int midValCount = 0;
 
-                List<BlockPos> amethysts = new ArrayList<>();
-                List<BlockPos> redstones = new ArrayList<>();
-                List<BlockPos> rares = new ArrayList<>();
-                List<BlockPos> structures = new ArrayList<>();
-                List<OreTarget> ores = new ArrayList<>();
+                Vec3d bestBaseAnchor = chunkAnchorPos.get(cp);
+                Vec3d highScoreAnchor = chunkAnchorPos.get(cp);
 
+                int baseX = cp.getStartX();
+                int baseZ = cp.getStartZ();
                 ChunkSection[] sections = chunk.getSectionArray();
-                int bottomSection = chunk.getBottomSectionCoord();
 
-                for (int s = 0; s < sections.length; s++) {
-                    ChunkSection section = sections[s];
+                for (int si = 0; si < sections.length; si++) {
+                    ChunkSection section = sections[si];
                     if (section == null || section.isEmpty()) continue;
-
-                    boolean maybeInteresting = section.hasAny(state -> {
-                        Block b = state.getBlock();
-                        return b == Blocks.AMETHYST_CLUSTER
-                                || RARE_BLOCKS.contains(b)
-                                || REDSTONE_BLOCKS.contains(b)
-                                || STRUCTURE_BLOCKS.contains(b)
-                                || (showXray && XRAY_BLOCKS.contains(b));
-                    });
-                    if (!maybeInteresting) continue;
-
-                    int baseY = (bottomSection + s) << 4;
-                    int baseX = cx << 4;
-                    int baseZ = cz << 4;
+                    int sectionBottomY = minY + (si * 16);
 
                     for (int ly = 0; ly < 16; ly++) {
-                        for (int lz = 0; lz < 16; lz++) {
-                            for (int lx = 0; lx < 16; lx++) {
-                                BlockState st = section.getBlockState(lx, ly, lz);
-                                Block b = st.getBlock();
-                                BlockPos pos = null;
+                        int y = sectionBottomY + ly;
+                        for (int lx = 0; lx < 16; lx++) {
+                            for (int lz = 0; lz < 16; lz++) {
+                                BlockState state = section.getBlockState(lx, ly, lz);
+                                if (state.isAir()) continue;
+                                Block b = state.getBlock();
 
-                                if (b == Blocks.AMETHYST_CLUSTER) {
-                                    pos = new BlockPos(baseX + lx, baseY + ly, baseZ + lz);
-                                    amethysts.add(pos);
-                                } else if (RARE_BLOCKS.contains(b)) {
-                                    pos = new BlockPos(baseX + lx, baseY + ly, baseZ + lz);
-                                    rares.add(pos);
-                                } else if (REDSTONE_BLOCKS.contains(b)) {
-                                    pos = new BlockPos(baseX + lx, baseY + ly, baseZ + lz);
-                                    redstones.add(pos);
-                                } else if (STRUCTURE_BLOCKS.contains(b)) {
-                                    pos = new BlockPos(baseX + lx, baseY + ly, baseZ + lz);
-                                    structures.add(pos);
+                                // 보라색: 상자/통/셜커
+                                if (isStorageBlock(b)) {
+                                    mpos.set(baseX + lx, y, baseZ + lz);
+                                    chestCount++;
+                                    Vec3d p = Vec3d.ofCenter(mpos);
+                                    nextPurpleTargets.add(p);
+                                    if (highScoreAnchor == null) highScoreAnchor = p;
+                                    if (!world.isSkyVisible(mpos.up())) {
+                                        undergroundChestCount++;
+                                        if (bestBaseAnchor == null) bestBaseAnchor = p;
+                                    }
+                                }
+                                // 하늘색: 자수정 군집
+                                else if (b == Blocks.AMETHYST_CLUSTER) {
+                                    mpos.set(baseX + lx, y, baseZ + lz);
+                                    nextBlueChunks.add(cp);
+                                    nextBlueTargets.add(Vec3d.ofCenter(mpos));
+                                }
+                                // 빨강색: 희귀/기지 블록 (다이아 블록 포함)
+                                else if (isRedBlock(b)) {
+                                    mpos.set(baseX + lx, y, baseZ + lz);
+                                    nextRedChunks.add(cp);
+                                    Vec3d p = Vec3d.ofCenter(mpos);
+                                    nextRedTargets.add(p);
+                                    if (b == Blocks.RESPAWN_ANCHOR || b == Blocks.DIAMOND_BLOCK) {
+                                        highValCount++;
+                                        highScoreAnchor = p;
+                                    }
+                                }
+                                // 하양색: 레드스톤/레일
+                                else if (isWhiteBlock(b)) {
+                                    mpos.set(baseX + lx, y, baseZ + lz);
+                                    whiteCount++;
+                                    nextWhiteChunks.add(cp);
+                                    Vec3d p = Vec3d.ofCenter(mpos);
+                                    nextWhiteTargets.add(p);
+                                    if (highScoreAnchor == null) highScoreAnchor = p;
+                                    if (!world.isSkyVisible(mpos.up())) {
+                                        undergroundWhiteCount++;
+                                        if (bestBaseAnchor == null) bestBaseAnchor = p;
+                                    }
+                                }
+                                // 고득점 기지 핵심 블록 (+10점)
+                                else if (isHighValueBaseBlock(b)) {
+                                    mpos.set(baseX + lx, y, baseZ + lz);
+                                    highValCount++;
+                                    highScoreAnchor = Vec3d.ofCenter(mpos);
+                                }
+                                // 고득점 기지 보조 블록 (+5점)
+                                else if (isMidValueBaseBlock(b)) {
+                                    mpos.set(baseX + lx, y, baseZ + lz);
+                                    midValCount++;
+                                    if (highScoreAnchor == null) highScoreAnchor = Vec3d.ofCenter(mpos);
                                 }
 
-                                if (showXray && XRAY_BLOCKS.contains(b)) {
-                                    if (pos == null) pos = new BlockPos(baseX + lx, baseY + ly, baseZ + lz);
-                                    ores.add(new OreTarget(pos, getOreColor(b)));
+                                // 검정 모드 4: 구조물 안내
+                                if (blackMode == BLACK_MODE_STRUCTURES && isStructureBlock(b)) {
+                                    mpos.set(baseX + lx, y, baseZ + lz);
+                                    nextBlackChunks.add(cp);
+                                    nextBlackTargets.add(Vec3d.ofCenter(mpos));
                                 }
                             }
                         }
                     }
                 }
 
-                updateMapList(amethystPositionsByChunk, key, amethysts);
-                updateMapList(redstonePositionsByChunk, key, redstones);
-                updateMapList(rarePositionsByChunk, key, rares);
-                updateMapList(structurePositionsByChunk, key, structures);
-                if (!ores.isEmpty()) xrayOresByChunk.put(key, ores);
-                else xrayOresByChunk.remove(key);
+                if (chestCount >= CHEST_THRESHOLD) {
+                    nextPurpleChunks.put(cp, chestCount);
+                }
+
+                // 검정 모드 1: 고득점 기지 (복합 점수 >= 20)
+                if (blackMode == BLACK_MODE_HIGH_SCORE) {
+                    int farmEntities = farmEntityCount.getOrDefault(cp, 0);
+                    int score = (highValCount * 10)
+                        + (midValCount * 5)
+                        + (chestCount * 3)
+                        + (whiteCount * 2)
+                        + (farmEntities * 2);
+
+                    if (score >= HIGH_SCORE_THRESHOLD) {
+                        nextBlackChunks.add(cp);
+                        Vec3d anchor = highScoreAnchor != null
+                            ? highScoreAnchor
+                            : new Vec3d(cp.getStartX() + 8.5, self.getY(), cp.getStartZ() + 8.5);
+                        nextBlackTargets.add(anchor);
+
+                        if (alertedHighScoreChunks.add(cp)) {
+                            self.sendMessage(Text.literal(String.format(
+                                "§8[고득점 기지 발견!] §f점수 §e%d점 §7| 좌표 §bX:%d Y:%d Z:%d §7(상자:%d, 레드스톤:%d)",
+                                score, (int) anchor.x, (int) anchor.y, (int) anchor.z, chestCount, whiteCount
+                            )), false);
+                            self.playSound(SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.2f);
+                        }
+                    }
+                }
+                // 검정 모드 2: 지하 기지 찾기 (하늘 덮임 + 상자 5개 이상 또는 하양 10개 이상)
+                else if (blackMode == BLACK_MODE_BEST_BASE) {
+                    if (undergroundChestCount >= 5 || undergroundWhiteCount >= 10) {
+                        nextBlackChunks.add(cp);
+                        Vec3d anchor = bestBaseAnchor != null
+                            ? bestBaseAnchor
+                            : new Vec3d(cp.getStartX() + 8.5, self.getY(), cp.getStartZ() + 8.5);
+                        nextBlackTargets.add(anchor);
+                    }
+                }
             }
         }
 
-        scannedBlockChunks.retainAll(loadedKeys);
-        amethystPositionsByChunk.keySet().retainAll(loadedKeys);
-        redstonePositionsByChunk.keySet().retainAll(loadedKeys);
-        rarePositionsByChunk.keySet().retainAll(loadedKeys);
-        structurePositionsByChunk.keySet().retainAll(loadedKeys);
-        xrayOresByChunk.keySet().retainAll(loadedKeys);
-    }
-
-    private static void recomputeBestBases(MinecraftClient client) {
-        bestBaseCandidates.clear();
-        if (client.world == null) return;
-
-        Set<Long> keys = new HashSet<>();
-        keys.addAll(chestPositionsByChunk.keySet());
-        keys.addAll(redstonePositionsByChunk.keySet());
-        keys.addAll(whiteEntityCountByChunk.keySet());
-
-        for (Long key : keys) {
-            List<BlockPos> chests = chestPositionsByChunk.getOrDefault(key, Collections.emptyList());
-            List<BlockPos> redstones = redstonePositionsByChunk.getOrDefault(key, Collections.emptyList());
-            int whiteEntities = whiteEntityCountByChunk.getOrDefault(key, 0);
-
-            int chestCount = chests.size();
-            int whiteTotal = redstones.size() + whiteEntities;
-
-            if (chestCount < BEST_BASE_CHEST_THRESHOLD && whiteTotal < BEST_BASE_WHITE_THRESHOLD) {
-                continue;
+        // 검정 모드 3: 죽은 좌표 안내
+        if (blackMode == BLACK_MODE_DEATH_POS) {
+            Vec3d deathTarget = null;
+            Optional<GlobalPos> lastDeathOpt = self.getLastDeathPos();
+            if (lastDeathOpt.isPresent()) {
+                GlobalPos gp = lastDeathOpt.get();
+                if (gp.dimension().equals(world.getRegistryKey())) {
+                    deathTarget = Vec3d.ofCenter(gp.pos());
+                }
             }
-
-            BlockPos coveredAnchor = findCoveredBlock(client, chests);
-            if (coveredAnchor == null) {
-                coveredAnchor = findCoveredBlock(client, redstones);
+            if (deathTarget == null && lastClientDeathPos != null
+                && world.getRegistryKey().getValue().toString().equals(lastClientDeathDim)) {
+                deathTarget = lastClientDeathPos;
             }
-            if (coveredAnchor != null) {
-                bestBaseCandidates.put(key, Vec3d.ofCenter(coveredAnchor));
+            if (deathTarget != null) {
+                nextBlackChunks.add(new ChunkPos(BlockPos.ofFloored(deathTarget)));
+                nextBlackTargets.add(deathTarget);
             }
         }
+
+        // 거리순 정렬 및 상한 적용
+        purpleChunks.clear(); purpleChunks.putAll(nextPurpleChunks);
+        blueChunks.clear(); blueChunks.addAll(nextBlueChunks);
+        orangeChunks.clear(); orangeChunks.addAll(nextOrangeChunks);
+        redChunks.clear(); redChunks.addAll(nextRedChunks);
+        whiteChunks.clear(); whiteChunks.addAll(nextWhiteChunks);
+        blackChunks = nextBlackChunks;
+
+        purpleTargets = keepNearest(nextPurpleTargets, refPos, MAX_TARGETS_PER_TYPE);
+        blueTargets = keepNearest(nextBlueTargets, refPos, MAX_TARGETS_PER_TYPE);
+        orangeTargets = keepNearest(nextOrangeTargets, refPos, MAX_TARGETS_PER_TYPE);
+        redTargets = keepNearest(nextRedTargets, refPos, MAX_TARGETS_PER_TYPE);
+        whiteTargets = keepNearest(nextWhiteTargets, refPos, MAX_TARGETS_PER_TYPE);
+        blackTargets = keepNearest(nextBlackTargets, refPos, MAX_TARGETS_PER_TYPE);
     }
 
-    private static BlockPos findCoveredBlock(MinecraftClient client, List<BlockPos> positions) {
-        for (BlockPos pos : positions) {
-            if (!client.world.isSkyVisible(pos.up())) {
-                return pos;
-            }
-        }
-        return null;
+    private static List<Vec3d> keepNearest(List<Vec3d> list, Vec3d origin, int limit) {
+        if (list.size() <= limit) return list;
+        list.sort(Comparator.comparingDouble(v -> v.squaredDistanceTo(origin)));
+        return new ArrayList<>(list.subList(0, limit));
     }
 
-    private static Vec3d getActiveDeathPos(MinecraftClient client) {
-        if (client.player == null || client.world == null) return null;
-        Optional<GlobalPos> opt = client.player.getLastDeathPos();
-        if (opt.isPresent()) {
-            GlobalPos gp = opt.get();
-            if (gp.dimension().equals(client.world.getRegistryKey())) {
-                return Vec3d.ofCenter(gp.pos());
-            }
-        }
-        if (manualDeathPos != null && manualDeathDim != null && manualDeathDim.equals(client.world.getRegistryKey())) {
-            return manualDeathPos;
-        }
-        return null;
+    private static boolean isStorageBlock(Block b) {
+        return b == Blocks.CHEST
+            || b == Blocks.TRAPPED_CHEST
+            || b == Blocks.BARREL
+            || b instanceof ShulkerBoxBlock;
     }
 
-    private static void updateMapList(Map<Long, List<BlockPos>> map, long key, List<BlockPos> list) {
-        if (!list.isEmpty()) map.put(key, list);
-        else map.remove(key);
+    private static boolean isRedBlock(Block b) {
+        return b == Blocks.ANCIENT_DEBRIS
+            || b == Blocks.DEEPSLATE_EMERALD_ORE
+            || b == Blocks.DEEPSLATE_COAL_ORE
+            || b == Blocks.RESPAWN_ANCHOR
+            || b == Blocks.DIAMOND_BLOCK;
     }
 
-    private static void pruneOldSounds(long now) {
-        long cutoff = now - SOUND_WINDOW_MS;
-        pruneMap(generalSoundMap, lastGeneralSoundPos, cutoff);
-        pruneMap(prioritySoundMap, lastPrioritySoundPos, cutoff);
+    private static boolean isWhiteBlock(Block b) {
+        return b == Blocks.REDSTONE_WIRE
+            || b == Blocks.REDSTONE_BLOCK
+            || b == Blocks.REDSTONE_TORCH
+            || b == Blocks.REDSTONE_WALL_TORCH
+            || b == Blocks.REPEATER
+            || b == Blocks.COMPARATOR
+            || b == Blocks.PISTON
+            || b == Blocks.STICKY_PISTON
+            || b == Blocks.OBSERVER
+            || b == Blocks.HOPPER
+            || b == Blocks.DROPPER
+            || b == Blocks.DISPENSER
+            || b == Blocks.REDSTONE_LAMP
+            || b == Blocks.TARGET
+            || b == Blocks.SCULK_SENSOR
+            || b == Blocks.CALIBRATED_SCULK_SENSOR
+            || b == Blocks.CRAFTER
+            || b == Blocks.RAIL
+            || b == Blocks.POWERED_RAIL
+            || b == Blocks.DETECTOR_RAIL
+            || b == Blocks.ACTIVATOR_RAIL;
     }
 
-    private static void pruneMap(Map<Long, Deque<Long>> map, Map<Long, Vec3d> posMap, long cutoff) {
-        map.entrySet().removeIf(entry -> {
-            Deque<Long> q = entry.getValue();
-            while (!q.isEmpty() && q.peekFirst() < cutoff) {
-                q.pollFirst();
-            }
-            if (q.isEmpty()) {
-                posMap.remove(entry.getKey());
-                return true;
-            }
-            return false;
-        });
+    private static boolean isHighValueBaseBlock(Block b) {
+        return b == Blocks.NETHER_PORTAL
+            || b == Blocks.ENCHANTING_TABLE
+            || b == Blocks.ENDER_CHEST
+            || b == Blocks.BEACON
+            || b == Blocks.RESPAWN_ANCHOR;
     }
 
-    private static float[] resolveChunkColor(long chunkKey) {
-        if (showBestBase && bestBaseCandidates.containsKey(chunkKey)) return COLOR_BLACK;
-        if (showPlayers && playerChunkSet.contains(chunkKey)) return COLOR_ORANGE;
-        if (showRare && rarePositionsByChunk.containsKey(chunkKey)) return COLOR_RED;
-        if (showPrioritySounds && prioritySoundMap.getOrDefault(chunkKey, new ArrayDeque<>()).size() >= PRIORITY_SOUND_THRESHOLD) return COLOR_YELLOW;
-        if (showChests && chestPositionsByChunk.getOrDefault(chunkKey, Collections.emptyList()).size() >= CHEST_THRESHOLD) return COLOR_PURPLE;
-        if (showRedstone && (redstonePositionsByChunk.containsKey(chunkKey) || whiteEntityCountByChunk.containsKey(chunkKey))) return COLOR_WHITE;
-        if (showAmethyst && amethystPositionsByChunk.containsKey(chunkKey)) return COLOR_CYAN;
-        if (showGeneralSounds && generalSoundMap.getOrDefault(chunkKey, new ArrayDeque<>()).size() >= GENERAL_SOUND_THRESHOLD) return COLOR_GREEN;
-        return null;
+    private static boolean isMidValueBaseBlock(Block b) {
+        return b == Blocks.ANVIL
+            || b == Blocks.CHIPPED_ANVIL
+            || b == Blocks.DAMAGED_ANVIL
+            || b == Blocks.BREWING_STAND
+            || b == Blocks.FURNACE
+            || b == Blocks.BLAST_FURNACE
+            || b == Blocks.SMOKER
+            || b == Blocks.CRAFTING_TABLE
+            || b == Blocks.SMITHING_TABLE
+            || b == Blocks.GRINDSTONE
+            || b == Blocks.STONECUTTER
+            || b instanceof BedBlock;
     }
 
-    private static void renderAll(MatrixStack matrices, Vec3d camPos, MinecraftClient client) {
-        Set<Long> activeChunks = new HashSet<>();
-        if (showBestBase) activeChunks.addAll(bestBaseCandidates.keySet());
-        if (showPlayers) activeChunks.addAll(playerChunkSet);
-        if (showRare) activeChunks.addAll(rarePositionsByChunk.keySet());
-        if (showRedstone) {
-            activeChunks.addAll(redstonePositionsByChunk.keySet());
-            activeChunks.addAll(whiteEntityCountByChunk.keySet());
-        }
-        if (showChests) activeChunks.addAll(chestPositionsByChunk.keySet());
-        if (showAmethyst) activeChunks.addAll(amethystPositionsByChunk.keySet());
-        if (showPrioritySounds) activeChunks.addAll(prioritySoundMap.keySet());
-        if (showGeneralSounds) activeChunks.addAll(generalSoundMap.keySet());
+    private static boolean isStructureBlock(Block b) {
+        return b == Blocks.SPAWNER
+            || b == Blocks.TRIAL_SPAWNER
+            || b == Blocks.VAULT
+            || b == Blocks.END_PORTAL_FRAME
+            || b == Blocks.SCULK_SHRIEKER
+            || b == Blocks.BELL;
+    }
 
-        Vec3d deathPos = showDeathPos ? getActiveDeathPos(client) : null;
-        List<BlockPos> nearestStructures = showStructures ? collectNearest(structurePositionsByChunk.values(), camPos, MAX_TARGETS_PER_TYPE) : Collections.emptyList();
-        List<OreTarget> nearestOres = showXray ? collectNearestOres(camPos, MAX_XRAY_ORES) : Collections.emptyList();
+    private static void clearAllData() {
+        generalSounds.clear();
+        prioritySounds.clear();
+        lastGeneralSoundPos.clear();
+        lastPrioritySoundPos.clear();
+        purpleChunks.clear();
+        blueChunks.clear();
+        orangeChunks.clear();
+        redChunks.clear();
+        whiteChunks.clear();
+        blackChunks.clear();
+        alertedHighScoreChunks.clear();
+        purpleTargets = new ArrayList<>();
+        blueTargets = new ArrayList<>();
+        orangeTargets = new ArrayList<>();
+        redTargets = new ArrayList<>();
+        whiteTargets = new ArrayList<>();
+        blackTargets = new ArrayList<>();
+    }
 
-        if (activeChunks.isEmpty() && otherPlayerPositions.isEmpty() && whiteEntityPositions.isEmpty()
-                && deathPos == null && nearestStructures.isEmpty() && nearestOres.isEmpty()) {
-            return;
-        }
+    // ===== 월드 렌더링 (1.21.1 벽 투시 ESP + 트레이서) =====
+    private void onWorldRender(WorldRenderContext context) {
+        if (!modEnabled) return;
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client.player == null || client.world == null) return;
 
-        VertexConsumerProvider.Immediate consumers = client.getBufferBuilders().getEntityVertexConsumers();
+        MatrixStack matrices = context.matrixStack();
+        if (matrices == null || context.camera() == null) return;
+
+        Vec3d camPos = context.camera().getPos();
+        Entity camEnt = client.getCameraEntity() != null ? client.getCameraEntity() : client.player;
+        float yawRad = (float) Math.toRadians(camEnt.getYaw());
+        float pitchRad = (float) Math.toRadians(camEnt.getPitch());
+        Vec3d lookVec = new Vec3d(
+            -MathHelper.sin(yawRad) * MathHelper.cos(pitchRad),
+            -MathHelper.sin(pitchRad),
+            MathHelper.cos(yawRad) * MathHelper.cos(pitchRad)
+        );
+        Vec3d tracerStart = camPos.add(lookVec.multiply(1.5));
+
+        double highlightY = Math.floor(camEnt.getY()) - 1.0;
+        long now = System.currentTimeMillis();
+
+        List<Vec3d> activeGreenSounds = new ArrayList<>();
+        List<Vec3d> activeYellowSounds = new ArrayList<>();
 
         matrices.push();
         matrices.translate(-camPos.x, -camPos.y, -camPos.z);
-        Matrix4f mat = matrices.peek().getPositionMatrix();
-        float chunkY = (float) (camPos.y - 1.55);
 
-        Vec3d look = Vec3d.fromPolar(client.player.getPitch(), client.player.getYaw()).normalize();
-        Vec3d tracerStart = camPos.add(look.multiply(0.6));
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
+        RenderSystem.disableDepthTest();
+        RenderSystem.depthMask(false);
+        RenderSystem.disableCull();
+        RenderSystem.setShader(GameRenderer::getPositionColorProgram);
 
-        List<BlockPos> nearestChests = showChests ? collectNearest(chestPositionsByChunk.values(), camPos, MAX_TARGETS_PER_TYPE) : Collections.emptyList();
-        List<BlockPos> nearestAmethysts = showAmethyst ? collectNearest(amethystPositionsByChunk.values(), camPos, MAX_TARGETS_PER_TYPE) : Collections.emptyList();
-        List<BlockPos> nearestRedstones = showRedstone ? collectNearest(redstonePositionsByChunk.values(), camPos, MAX_TARGETS_PER_TYPE) : Collections.emptyList();
-        List<BlockPos> nearestRares = showRare ? collectNearest(rarePositionsByChunk.values(), camPos, MAX_TARGETS_PER_TYPE) : Collections.emptyList();
+        // 1. 채워진 면 렌더링 (청크 하이라이트 + ESP 박스)
+        BufferBuilder fillBuf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
 
-        List<Vec3d> yellowPoints = new ArrayList<>();
-        List<Vec3d> greenPoints = new ArrayList<>();
-        for (Long key : activeChunks) {
-            if (showPrioritySounds && prioritySoundMap.getOrDefault(key, new ArrayDeque<>()).size() >= PRIORITY_SOUND_THRESHOLD && lastPrioritySoundPos.containsKey(key)) {
-                yellowPoints.add(lastPrioritySoundPos.get(key));
-            } else if (showGeneralSounds && generalSoundMap.getOrDefault(key, new ArrayDeque<>()).size() >= GENERAL_SOUND_THRESHOLD && lastGeneralSoundPos.containsKey(key)) {
-                greenPoints.add(lastGeneralSoundPos.get(key));
+        if (showPurple) {
+            for (ChunkPos cp : purpleChunks.keySet()) {
+                drawChunkHighlight(matrices, fillBuf, cp, highlightY, 0.68f, 0.20f, 0.95f, 0.22f);
             }
         }
-
-        // 1) 채워진 박스 & 청크 평면 렌더링
-        VertexConsumer boxBuf = consumers.getBuffer(RenderLayers.debugFilledBox());
-
-        for (Long key : activeChunks) {
-            float[] color = resolveChunkColor(key);
-            if (color == null) continue;
-            float minX = ChunkPos.getPackedX(key) << 4;
-            float minZ = ChunkPos.getPackedZ(key) << 4;
-            drawDoubleSidedHorizontalQuad(boxBuf, mat, minX, chunkY, minZ, minX + 16, minZ + 16, color, CHUNK_ALPHA);
+        if (showGreen) {
+            for (ChunkPos cp : generalSounds.keySet()) {
+                if (countRecentSounds(generalSounds, cp, now) >= GENERAL_SOUND_THRESHOLD) {
+                    drawChunkHighlight(matrices, fillBuf, cp, highlightY + 0.05, 0.20f, 0.90f, 0.30f, 0.22f);
+                    Vec3d sp = lastGeneralSoundPos.get(cp);
+                    if (sp != null) activeGreenSounds.add(sp);
+                }
+            }
+        }
+        if (showYellow) {
+            for (ChunkPos cp : prioritySounds.keySet()) {
+                if (countRecentSounds(prioritySounds, cp, now) >= PRIORITY_SOUND_THRESHOLD) {
+                    drawChunkHighlight(matrices, fillBuf, cp, highlightY + 0.10, 1.00f, 0.92f, 0.15f, 0.25f);
+                    Vec3d sp = lastPrioritySoundPos.get(cp);
+                    if (sp != null) activeYellowSounds.add(sp);
+                }
+            }
+        }
+        if (showBlue) {
+            for (ChunkPos cp : blueChunks) {
+                drawChunkHighlight(matrices, fillBuf, cp, highlightY + 0.15, 0.20f, 0.85f, 1.00f, 0.22f);
+            }
+        }
+        if (showOrange) {
+            for (ChunkPos cp : orangeChunks) {
+                drawChunkHighlight(matrices, fillBuf, cp, highlightY + 0.20, 1.00f, 0.52f, 0.10f, 0.30f);
+            }
+        }
+        if (showRed) {
+            for (ChunkPos cp : redChunks) {
+                drawChunkHighlight(matrices, fillBuf, cp, highlightY + 0.25, 0.95f, 0.15f, 0.15f, 0.26f);
+            }
+        }
+        if (showWhite) {
+            for (ChunkPos cp : whiteChunks) {
+                drawChunkHighlight(matrices, fillBuf, cp, highlightY + 0.30, 0.95f, 0.95f, 0.95f, 0.22f);
+            }
+        }
+        if (blackMode != BLACK_MODE_OFF) {
+            for (ChunkPos cp : blackChunks) {
+                drawChunkHighlight(matrices, fillBuf, cp, highlightY + 0.35, 0.06f, 0.06f, 0.08f, 0.42f);
+            }
         }
 
         if (showEsp) {
-            if (showBestBase) {
-                for (Vec3d p : bestBaseCandidates.values()) {
-                    drawFilledBox(boxBuf, mat, (float) p.x - 0.7f, (float) p.y - 0.7f, (float) p.z - 0.7f,
-                            (float) p.x + 0.7f, (float) p.y + 0.7f, (float) p.z + 0.7f, COLOR_BLACK, 0.75f);
-                }
-            }
-            if (deathPos != null) {
-                drawFilledBox(boxBuf, mat, (float) deathPos.x - 0.35f, (float) deathPos.y - 1.0f, (float) deathPos.z - 0.35f,
-                        (float) deathPos.x + 0.35f, (float) deathPos.y + 4.0f, (float) deathPos.z + 0.35f, COLOR_BLACK, 0.75f);
-            }
-            for (BlockPos pos : nearestStructures) {
-                drawFilledBox(boxBuf, mat, pos.getX() - 0.04f, pos.getY() - 0.04f, pos.getZ() - 0.04f,
-                        pos.getX() + 1.04f, pos.getY() + 1.04f, pos.getZ() + 1.04f, COLOR_BLACK, 0.7f);
-            }
-            if (showPlayers) {
-                synchronized (otherPlayerPositions) {
-                    for (Vec3d p : otherPlayerPositions) {
-                        drawFilledBox(boxBuf, mat, (float) p.x - 0.35f, (float) p.y - 1.0f, (float) p.z - 0.35f,
-                                (float) p.x + 0.35f, (float) p.y + 0.9f, (float) p.z + 0.35f, COLOR_ORANGE, BOX_ALPHA);
-                    }
-                }
-            }
-            if (showRedstone) {
-                synchronized (whiteEntityPositions) {
-                    for (Vec3d p : whiteEntityPositions) {
-                        drawFilledBox(boxBuf, mat, (float) p.x - 0.45f, (float) p.y - 0.5f, (float) p.z - 0.45f,
-                                (float) p.x + 0.45f, (float) p.y + 1.0f, (float) p.z + 0.45f, COLOR_WHITE, BOX_ALPHA);
-                    }
-                }
-            }
-            for (BlockPos pos : nearestRares) drawBlockBox(boxBuf, mat, pos, COLOR_RED);
-            for (BlockPos pos : nearestRedstones) drawBlockBox(boxBuf, mat, pos, COLOR_WHITE);
-            for (BlockPos pos : nearestChests) drawBlockBox(boxBuf, mat, pos, COLOR_PURPLE);
-            for (BlockPos pos : nearestAmethysts) drawBlockBox(boxBuf, mat, pos, COLOR_CYAN);
-            for (Vec3d p : yellowPoints) {
-                drawFilledBox(boxBuf, mat, (float) p.x - 0.4f, (float) p.y - 0.4f, (float) p.z - 0.4f,
-                        (float) p.x + 0.4f, (float) p.y + 0.4f, (float) p.z + 0.4f, COLOR_YELLOW, BOX_ALPHA);
-            }
-            for (Vec3d p : greenPoints) {
-                drawFilledBox(boxBuf, mat, (float) p.x - 0.4f, (float) p.y - 0.4f, (float) p.z - 0.4f,
-                        (float) p.x + 0.4f, (float) p.y + 0.4f, (float) p.z + 0.4f, COLOR_GREEN, BOX_ALPHA);
+            if (showPurple) drawFilledGroup(matrices, fillBuf, purpleTargets,      0.68f, 0.20f, 0.95f, 0.28f, 0.50);
+            if (showGreen)  drawFilledGroup(matrices, fillBuf, activeGreenSounds,  0.20f, 0.90f, 0.30f, 0.25f, 0.45);
+            if (showYellow) drawFilledGroup(matrices, fillBuf, activeYellowSounds, 1.00f, 0.92f, 0.15f, 0.30f, 0.50);
+            if (showBlue)   drawFilledGroup(matrices, fillBuf, blueTargets,        0.20f, 0.85f, 1.00f, 0.28f, 0.48);
+            if (showOrange) drawFilledGroup(matrices, fillBuf, orangeTargets,      1.00f, 0.52f, 0.10f, 0.30f, 0.55);
+            if (showRed)    drawFilledGroup(matrices, fillBuf, redTargets,         0.95f, 0.15f, 0.15f, 0.28f, 0.50);
+            if (showWhite)  drawFilledGroup(matrices, fillBuf, whiteTargets,       0.95f, 0.95f, 0.95f, 0.26f, 0.45);
+            if (blackMode != BLACK_MODE_OFF) {
+                drawFilledGroup(matrices, fillBuf, blackTargets, 0.05f, 0.05f, 0.08f, 0.45f, 0.65);
             }
         }
 
-        // X-Ray 광석 채움 박스
-        if (showXray) {
-            for (OreTarget ore : nearestOres) {
-                drawBlockBox(boxBuf, mat, ore.pos(), ore.color());
-            }
+        BuiltBuffer builtFill = fillBuf.endNullable();
+        if (builtFill != null) {
+            BufferRenderer.drawWithGlobalProgram(builtFill);
         }
 
-        consumers.draw(RenderLayers.debugFilledBox());
+        // 2. 선 렌더링 (ESP 테두리 + 트레이서 안내선)
+        RenderSystem.lineWidth(2.0f);
+        BufferBuilder lineBuf = Tessellator.getInstance().begin(VertexFormat.DrawMode.DEBUG_LINES, VertexFormats.POSITION_COLOR);
 
-        // 2) 청크 테두리선 + ESP 3D 외곽선(원거리 시인성) + 위치 안내선(Tracer)
-        VertexConsumer lineBuf = consumers.getBuffer(RenderLayers.LINES);
-
-        for (Long key : activeChunks) {
-            float[] color = resolveChunkColor(key);
-            if (color == null) continue;
-            float minX = ChunkPos.getPackedX(key) << 4;
-            float minZ = ChunkPos.getPackedZ(key) << 4;
-            float maxX = minX + 16;
-            float maxZ = minZ + 16;
-            drawLine(lineBuf, mat, minX, chunkY, minZ, maxX, chunkY, minZ, color, 0.92f);
-            drawLine(lineBuf, mat, maxX, chunkY, minZ, maxX, chunkY, maxZ, color, 0.92f);
-            drawLine(lineBuf, mat, maxX, chunkY, maxZ, minX, chunkY, maxZ, color, 0.92f);
-            drawLine(lineBuf, mat, minX, chunkY, maxZ, minX, chunkY, minZ, color, 0.92f);
-        }
-
-        // ESP 외곽선 와이어프레임 (선과 연결된 블록을 멀리서도 또렷하게 표시)
         if (showEsp) {
-            if (showBestBase) {
-                for (Vec3d p : bestBaseCandidates.values()) {
-                    drawBoxOutline(lineBuf, mat, (float) p.x - 0.7f, (float) p.y - 0.7f, (float) p.z - 0.7f,
-                            (float) p.x + 0.7f, (float) p.y + 0.7f, (float) p.z + 0.7f, COLOR_BLACK, 1.0f);
+            if (showPurple) drawLineGroup(matrices, lineBuf, tracerStart, purpleTargets,      0.68f, 0.20f, 0.95f, 0.50);
+            if (showGreen)  drawLineGroup(matrices, lineBuf, tracerStart, activeGreenSounds,  0.20f, 0.90f, 0.30f, 0.45);
+            if (showYellow) drawLineGroup(matrices, lineBuf, tracerStart, activeYellowSounds, 1.00f, 0.92f, 0.15f, 0.50);
+            if (showBlue)   drawLineGroup(matrices, lineBuf, tracerStart, blueTargets,        0.20f, 0.85f, 1.00f, 0.48);
+            if (showOrange) drawLineGroup(matrices, lineBuf, tracerStart, orangeTargets,      1.00f, 0.52f, 0.10f, 0.55);
+            if (showRed)    drawLineGroup(matrices, lineBuf, tracerStart, redTargets,         0.95f, 0.15f, 0.15f, 0.50);
+            if (showWhite)  drawLineGroup(matrices, lineBuf, tracerStart, whiteTargets,       0.95f, 0.95f, 0.95f, 0.45);
+        }
+
+        if (blackMode != BLACK_MODE_OFF) {
+            for (Vec3d target : blackTargets) {
+                drawTracer(matrices, lineBuf, tracerStart, target, 0.05f, 0.05f, 0.08f, 1.0f);
+                if (showEsp) {
+                    drawBoxOutline(matrices, lineBuf, target, 0.65, 0.05f, 0.05f, 0.08f, 1.0f);
                 }
-            }
-            if (deathPos != null) {
-                drawBoxOutline(lineBuf, mat, (float) deathPos.x - 0.35f, (float) deathPos.y - 1.0f, (float) deathPos.z - 0.35f,
-                        (float) deathPos.x + 0.35f, (float) deathPos.y + 4.0f, (float) deathPos.z + 0.35f, COLOR_BLACK, 1.0f);
-            }
-            for (BlockPos pos : nearestStructures) drawBlockOutline(lineBuf, mat, pos, COLOR_BLACK);
-            if (showPlayers) {
-                synchronized (otherPlayerPositions) {
-                    for (Vec3d p : otherPlayerPositions) {
-                        drawBoxOutline(lineBuf, mat, (float) p.x - 0.35f, (float) p.y - 1.0f, (float) p.z - 0.35f,
-                                (float) p.x + 0.35f, (float) p.y + 0.9f, (float) p.z + 0.35f, COLOR_ORANGE, 1.0f);
-                    }
-                }
-            }
-            if (showRedstone) {
-                synchronized (whiteEntityPositions) {
-                    for (Vec3d p : whiteEntityPositions) {
-                        drawBoxOutline(lineBuf, mat, (float) p.x - 0.45f, (float) p.y - 0.5f, (float) p.z - 0.45f,
-                                (float) p.x + 0.45f, (float) p.y + 1.0f, (float) p.z + 0.45f, COLOR_WHITE, 1.0f);
-                    }
-                }
-            }
-            for (BlockPos pos : nearestRares) drawBlockOutline(lineBuf, mat, pos, COLOR_RED);
-            for (BlockPos pos : nearestRedstones) drawBlockOutline(lineBuf, mat, pos, COLOR_WHITE);
-            for (BlockPos pos : nearestChests) drawBlockOutline(lineBuf, mat, pos, COLOR_PURPLE);
-            for (BlockPos pos : nearestAmethysts) drawBlockOutline(lineBuf, mat, pos, COLOR_CYAN);
-            for (Vec3d p : yellowPoints) {
-                drawBoxOutline(lineBuf, mat, (float) p.x - 0.4f, (float) p.y - 0.4f, (float) p.z - 0.4f,
-                        (float) p.x + 0.4f, (float) p.y + 0.4f, (float) p.z + 0.4f, COLOR_YELLOW, 1.0f);
-            }
-            for (Vec3d p : greenPoints) {
-                drawBoxOutline(lineBuf, mat, (float) p.x - 0.4f, (float) p.y - 0.4f, (float) p.z - 0.4f,
-                        (float) p.x + 0.4f, (float) p.y + 0.4f, (float) p.z + 0.4f, COLOR_GREEN, 1.0f);
             }
         }
 
-        // X-Ray 광석 외곽선
-        if (showXray) {
-            for (OreTarget ore : nearestOres) {
-                drawBlockOutline(lineBuf, mat, ore.pos(), ore.color());
-            }
+        BuiltBuffer builtLines = lineBuf.endNullable();
+        if (builtLines != null) {
+            BufferRenderer.drawWithGlobalProgram(builtLines);
         }
 
-        // 선(Tracer) 렌더링
-        if (showTracers) {
-            if (showBestBase) {
-                for (Vec3d p : bestBaseCandidates.values()) drawTracer(lineBuf, mat, tracerStart, p, COLOR_BLACK);
-            }
-            if (deathPos != null) drawTracer(lineBuf, mat, tracerStart, deathPos, COLOR_BLACK);
-            for (BlockPos pos : nearestStructures) drawTracer(lineBuf, mat, tracerStart, Vec3d.ofCenter(pos), COLOR_BLACK);
-            if (showPlayers) {
-                synchronized (otherPlayerPositions) {
-                    for (Vec3d p : otherPlayerPositions) drawTracer(lineBuf, mat, tracerStart, p, COLOR_ORANGE);
-                }
-            }
-            if (showRedstone) {
-                synchronized (whiteEntityPositions) {
-                    for (Vec3d p : whiteEntityPositions) drawTracer(lineBuf, mat, tracerStart, p, COLOR_WHITE);
-                }
-            }
-            for (BlockPos pos : nearestRares) drawTracer(lineBuf, mat, tracerStart, Vec3d.ofCenter(pos), COLOR_RED);
-            for (BlockPos pos : nearestRedstones) drawTracer(lineBuf, mat, tracerStart, Vec3d.ofCenter(pos), COLOR_WHITE);
-            for (BlockPos pos : nearestChests) drawTracer(lineBuf, mat, tracerStart, Vec3d.ofCenter(pos), COLOR_PURPLE);
-            for (BlockPos pos : nearestAmethysts) drawTracer(lineBuf, mat, tracerStart, Vec3d.ofCenter(pos), COLOR_CYAN);
-            for (Vec3d p : yellowPoints) drawTracer(lineBuf, mat, tracerStart, p, COLOR_YELLOW);
-            for (Vec3d p : greenPoints) drawTracer(lineBuf, mat, tracerStart, p, COLOR_GREEN);
-        }
+        // OpenGL 상태 복구
+        RenderSystem.lineWidth(1.0f);
+        RenderSystem.enableCull();
+        RenderSystem.depthMask(true);
+        RenderSystem.enableDepthTest();
+        RenderSystem.disableBlend();
 
-        consumers.draw(RenderLayers.LINES);
         matrices.pop();
     }
 
-    private static List<OreTarget> collectNearestOres(Vec3d camPos, int limit) {
-        List<OreTarget> all = new ArrayList<>();
-        for (List<OreTarget> list : xrayOresByChunk.values()) {
-            all.addAll(list);
+    private static void drawFilledGroup(
+        MatrixStack matrices, BufferBuilder buf, List<Vec3d> targets,
+        float r, float g, float b, float a, double halfSize
+    ) {
+        for (Vec3d t : targets) {
+            drawFilledBox(matrices, buf, t, halfSize, r, g, b, a);
         }
-        all.sort(Comparator.comparingDouble(o -> o.pos().getSquaredDistance(camPos.x, camPos.y, camPos.z)));
-        return all.size() > limit ? all.subList(0, limit) : all;
     }
 
-    private static void drawBlockBox(VertexConsumer buf, Matrix4f mat, BlockPos pos, float[] color) {
-        drawFilledBox(buf, mat, pos.getX() - 0.02f, pos.getY() - 0.02f, pos.getZ() - 0.02f,
-                pos.getX() + 1.02f, pos.getY() + 1.02f, pos.getZ() + 1.02f, color, BOX_ALPHA);
+    private static void drawLineGroup(
+        MatrixStack matrices, BufferBuilder buf, Vec3d tracerStart, List<Vec3d> targets,
+        float r, float g, float b, double halfSize
+    ) {
+        for (Vec3d t : targets) {
+            drawBoxOutline(matrices, buf, t, halfSize, r, g, b, 0.95f);
+            drawTracer(matrices, buf, tracerStart, t, r, g, b, 0.85f);
+        }
     }
 
-    private static void drawBlockOutline(VertexConsumer buf, Matrix4f mat, BlockPos pos, float[] color) {
-        drawBoxOutline(buf, mat, pos.getX() - 0.02f, pos.getY() - 0.02f, pos.getZ() - 0.02f,
-                pos.getX() + 1.02f, pos.getY() + 1.02f, pos.getZ() + 1.02f, color, 1.0f);
+    private static void drawChunkHighlight(
+        MatrixStack matrices, BufferBuilder vc, ChunkPos cp, double y,
+        float r, float g, float b, float a
+    ) {
+        float x1 = cp.getStartX();
+        float z1 = cp.getStartZ();
+        float x2 = x1 + 16.0f;
+        float z2 = z1 + 16.0f;
+        float yf = (float) y;
+        Matrix4f m = matrices.peek().getPositionMatrix();
+
+        vc.vertex(m, x1, yf, z1).color(r, g, b, a);
+        vc.vertex(m, x1, yf, z2).color(r, g, b, a);
+        vc.vertex(m, x2, yf, z2).color(r, g, b, a);
+        vc.vertex(m, x2, yf, z1).color(r, g, b, a);
     }
 
-    private static void drawBoxOutline(VertexConsumer buf, Matrix4f mat,
-                                       float x1, float y1, float z1, float x2, float y2, float z2,
-                                       float[] c, float a) {
+    private static void drawFilledBox(
+        MatrixStack matrices, BufferBuilder vc, Vec3d c, double h,
+        float r, float g, float b, float a
+    ) {
+        float x1 = (float) (c.x - h), y1 = (float) (c.y - h), z1 = (float) (c.z - h);
+        float x2 = (float) (c.x + h), y2 = (float) (c.y + h), z2 = (float) (c.z + h);
+        Matrix4f m = matrices.peek().getPositionMatrix();
+
+        // 아래
+        vc.vertex(m, x1, y1, z1).color(r, g, b, a);
+        vc.vertex(m, x2, y1, z1).color(r, g, b, a);
+        vc.vertex(m, x2, y1, z2).color(r, g, b, a);
+        vc.vertex(m, x1, y1, z2).color(r, g, b, a);
+        // 위
+        vc.vertex(m, x1, y2, z1).color(r, g, b, a);
+        vc.vertex(m, x1, y2, z2).color(r, g, b, a);
+        vc.vertex(m, x2, y2, z2).color(r, g, b, a);
+        vc.vertex(m, x2, y2, z1).color(r, g, b, a);
+        // 북
+        vc.vertex(m, x1, y1, z1).color(r, g, b, a);
+        vc.vertex(m, x1, y2, z1).color(r, g, b, a);
+        vc.vertex(m, x2, y2, z1).color(r, g, b, a);
+        vc.vertex(m, x2, y1, z1).color(r, g, b, a);
+        // 남
+        vc.vertex(m, x1, y1, z2).color(r, g, b, a);
+        vc.vertex(m, x2, y1, z2).color(r, g, b, a);
+        vc.vertex(m, x2, y2, z2).color(r, g, b, a);
+        vc.vertex(m, x1, y2, z2).color(r, g, b, a);
+        // 서
+        vc.vertex(m, x1, y1, z1).color(r, g, b, a);
+        vc.vertex(m, x1, y1, z2).color(r, g, b, a);
+        vc.vertex(m, x1, y2, z2).color(r, g, b, a);
+        vc.vertex(m, x1, y2, z1).color(r, g, b, a);
+        // 동
+        vc.vertex(m, x2, y1, z1).color(r, g, b, a);
+        vc.vertex(m, x2, y2, z1).color(r, g, b, a);
+        vc.vertex(m, x2, y2, z2).color(r, g, b, a);
+        vc.vertex(m, x2, y1, z2).color(r, g, b, a);
+    }
+
+    private static void drawBoxOutline(
+        MatrixStack matrices, BufferBuilder vc, Vec3d c, double h,
+        float r, float g, float b, float a
+    ) {
+        float x1 = (float) (c.x - h), y1 = (float) (c.y - h), z1 = (float) (c.z - h);
+        float x2 = (float) (c.x + h), y2 = (float) (c.y + h), z2 = (float) (c.z + h);
+
         // 바닥 4선
-        drawLine(buf, mat, x1, y1, z1, x2, y1, z1, c, a);
-        drawLine(buf, mat, x2, y1, z1, x2, y1, z2, c, a);
-        drawLine(buf, mat, x2, y1, z2, x1, y1, z2, c, a);
-        drawLine(buf, mat, x1, y1, z2, x1, y1, z1, c, a);
+        drawLine(matrices, vc, x1, y1, z1, x2, y1, z1, r, g, b, a);
+        drawLine(matrices, vc, x2, y1, z1, x2, y1, z2, r, g, b, a);
+        drawLine(matrices, vc, x2, y1, z2, x1, y1, z2, r, g, b, a);
+        drawLine(matrices, vc, x1, y1, z2, x1, y1, z1, r, g, b, a);
         // 천장 4선
-        drawLine(buf, mat, x1, y2, z1, x2, y2, z1, c, a);
-        drawLine(buf, mat, x2, y2, z1, x2, y2, z2, c, a);
-        drawLine(buf, mat, x2, y2, z2, x1, y2, z2, c, a);
-        drawLine(buf, mat, x1, y2, z2, x1, y2, z1, c, a);
+        drawLine(matrices, vc, x1, y2, z1, x2, y2, z1, r, g, b, a);
+        drawLine(matrices, vc, x2, y2, z1, x2, y2, z2, r, g, b, a);
+        drawLine(matrices, vc, x2, y2, z2, x1, y2, z2, r, g, b, a);
+        drawLine(matrices, vc, x1, y2, z2, x1, y2, z1, r, g, b, a);
         // 기둥 4선
-        drawLine(buf, mat, x1, y1, z1, x1, y2, z1, c, a);
-        drawLine(buf, mat, x2, y1, z1, x2, y2, z1, c, a);
-        drawLine(buf, mat, x2, y1, z2, x2, y2, z2, c, a);
-        drawLine(buf, mat, x1, y1, z2, x1, y2, z2, c, a);
+        drawLine(matrices, vc, x1, y1, z1, x1, y2, z1, r, g, b, a);
+        drawLine(matrices, vc, x2, y1, z1, x2, y2, z1, r, g, b, a);
+        drawLine(matrices, vc, x2, y1, z2, x2, y2, z2, r, g, b, a);
+        drawLine(matrices, vc, x1, y1, z2, x1, y2, z2, r, g, b, a);
     }
 
-    private static void drawTracer(VertexConsumer buf, Matrix4f mat, Vec3d start, Vec3d end, float[] color) {
-        drawLine(buf, mat, (float) start.x, (float) start.y, (float) start.z,
-                (float) end.x, (float) end.y, (float) end.z, color, 0.92f);
+    private static void drawTracer(
+        MatrixStack matrices, BufferBuilder vc, Vec3d from, Vec3d to,
+        float r, float g, float b, float a
+    ) {
+        drawLine(
+            matrices, vc,
+            (float) from.x, (float) from.y, (float) from.z,
+            (float) to.x, (float) to.y, (float) to.z,
+            r, g, b, a
+        );
     }
 
-    private static List<BlockPos> collectNearest(Collection<List<BlockPos>> groups, Vec3d camPos, int limit) {
-        List<BlockPos> all = new ArrayList<>();
-        for (List<BlockPos> list : groups) {
-            all.addAll(list);
-        }
-        all.sort(Comparator.comparingDouble(p -> p.getSquaredDistance(camPos.x, camPos.y, camPos.z)));
-        return all.size() > limit ? all.subList(0, limit) : all;
+    private static void drawLine(
+        MatrixStack matrices, BufferBuilder vc,
+        float x1, float y1, float z1,
+        float x2, float y2, float z2,
+        float r, float g, float b, float a
+    ) {
+        Matrix4f m = matrices.peek().getPositionMatrix();
+        vc.vertex(m, x1, y1, z1).color(r, g, b, a);
+        vc.vertex(m, x2, y2, z2).color(r, g, b, a);
     }
 
-    private static void drawDoubleSidedHorizontalQuad(VertexConsumer buf, Matrix4f mat,
-                                                      float minX, float y, float minZ, float maxX, float maxZ,
-                                                      float[] c, float a) {
-        buf.vertex(mat, minX, y, minZ).color(c[0], c[1], c[2], a);
-        buf.vertex(mat, minX, y, maxZ).color(c[0], c[1], c[2], a);
-        buf.vertex(mat, maxX, y, maxZ).color(c[0], c[1], c[2], a);
-        buf.vertex(mat, maxX, y, minZ).color(c[0], c[1], c[2], a);
-
-        buf.vertex(mat, minX, y, minZ).color(c[0], c[1], c[2], a);
-        buf.vertex(mat, maxX, y, minZ).color(c[0], c[1], c[2], a);
-        buf.vertex(mat, maxX, y, maxZ).color(c[0], c[1], c[2], a);
-        buf.vertex(mat, minX, y, maxZ).color(c[0], c[1], c[2], a);
-    }
-
-    private static void drawFilledBox(VertexConsumer buf, Matrix4f mat,
-                                      float x1, float y1, float z1, float x2, float y2, float z2,
-                                      float[] c, float a) {
-        float r = c[0], g = c[1], b = c[2];
-        buf.vertex(mat, x1, y1, z2).color(r, g, b, a);
-        buf.vertex(mat, x2, y1, z2).color(r, g, b, a);
-        buf.vertex(mat, x2, y2, z2).color(r, g, b, a);
-        buf.vertex(mat, x1, y2, z2).color(r, g, b, a);
-
-        buf.vertex(mat, x2, y1, z1).color(r, g, b, a);
-        buf.vertex(mat, x1, y1, z1).color(r, g, b, a);
-        buf.vertex(mat, x1, y2, z1).color(r, g, b, a);
-        buf.vertex(mat, x2, y2, z1).color(r, g, b, a);
-
-        buf.vertex(mat, x1, y1, z1).color(r, g, b, a);
-        buf.vertex(mat, x1, y1, z2).color(r, g, b, a);
-        buf.vertex(mat, x1, y2, z2).color(r, g, b, a);
-        buf.vertex(mat, x1, y2, z1).color(r, g, b, a);
-
-        buf.vertex(mat, x2, y1, z2).color(r, g, b, a);
-        buf.vertex(mat, x2, y1, z1).color(r, g, b, a);
-        buf.vertex(mat, x2, y2, z1).color(r, g, b, a);
-        buf.vertex(mat, x2, y2, z2).color(r, g, b, a);
-
-        buf.vertex(mat, x1, y2, z2).color(r, g, b, a);
-        buf.vertex(mat, x2, y2, z2).color(r, g, b, a);
-        buf.vertex(mat, x2, y2, z1).color(r, g, b, a);
-        buf.vertex(mat, x1, y2, z1).color(r, g, b, a);
-
-        buf.vertex(mat, x1, y1, z1).color(r, g, b, a);
-        buf.vertex(mat, x2, y1, z1).color(r, g, b, a);
-        buf.vertex(mat, x2, y1, z2).color(r, g, b, a);
-        buf.vertex(mat, x1, y1, z2).color(r, g, b, a);
-    }
-
-    private static void drawLine(VertexConsumer buf, Matrix4f mat,
-                                 float x1, float y1, float z1, float x2, float y2, float z2,
-                                 float[] c, float a) {
-        float dx = x2 - x1;
-        float dy = y2 - y1;
-        float dz = z2 - z1;
-        float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
-        float nx = len > 0.0001f ? dx / len : 0f;
-        float ny = len > 0.0001f ? dy / len : 1f;
-        float nz = len > 0.0001f ? dz / len : 0f;
-
-        buf.vertex(mat, x1, y1, z1).color(c[0], c[1], c[2], a).normal(nx, ny, nz).lineWidth(2.0f);
-        buf.vertex(mat, x2, y2, z2).color(c[0], c[1], c[2], a).normal(nx, ny, nz).lineWidth(2.0f);
-    }
-
-    /**
-     * J 키로 여는 통합 설정 메뉴 (ESP / X-Ray / 감지 거리 / 관전 / 색상별 토글)
-     */
+    // ===== J 키 설정 화면 =====
     public static class BaseFinderConfigScreen extends Screen {
-        protected BaseFinderConfigScreen() {
-            super(Text.literal("Anarchy BaseFinder 설정 (J)"));
-        }
+        private final Screen parent;
 
-        private Text toggleLabel(String name, boolean value) {
-            return Text.literal(name + ": " + (value ? "§aON" : "§cOFF"));
-        }
-
-        private Text radiusLabel() {
-            return Text.literal("§e감지 거리: §f" + detectRadius + " 청크");
+        public BaseFinderConfigScreen(Screen parent) {
+            super(Text.literal("BaseFinder 설정 (1.21.1)"));
+            this.parent = parent;
         }
 
         @Override
         protected void init() {
-            int cx = this.width / 2;
-            int y = 26;
-            int w = 162;
-            int h = 19;
-            int gapX = 8;
-            int stepY = 22;
-            int leftX = cx - w - gapX / 2;
-            int rightX = cx + gapX / 2;
-            int fullW = w * 2 + gapX;
+            int centerX = this.width / 2;
+            int colW = 165;
+            int gap = 8;
+            int leftX = centerX - colW - (gap / 2);
+            int rightX = centerX + (gap / 2);
+            int startY = Math.max(28, this.height / 2 - 102);
+            int rowH = 22;
 
-            // Row 1: ESP / X-Ray
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§bESP (원거리 블록 박스)", showEsp), b -> {
-                showEsp = !showEsp;
-                b.setMessage(toggleLabel("§bESP (원거리 블록 박스)", showEsp));
-            }).dimensions(leftX, y, w, h).build());
+            // 왼쪽 열: 색상 감지 토글
+            addToggle(leftX, startY, colW, "보라 (상자/셜커)", () -> showPurple, v -> showPurple = v);
+            addToggle(leftX, startY + rowH, colW, "초록 (일반 소리)", () -> showGreen, v -> showGreen = v);
+            addToggle(leftX, startY + rowH * 2, colW, "노랑 (발소리/상자소리)", () -> showYellow, v -> showYellow = v);
+            addToggle(leftX, startY + rowH * 3, colW, "하늘 (자수정)", () -> showBlue, v -> showBlue = v);
+            addToggle(leftX, startY + rowH * 4, colW, "주황 (플레이어)", () -> showOrange, v -> showOrange = v);
+            addToggle(leftX, startY + rowH * 5, colW, "빨강 (희귀/다이아블록)", () -> showRed, v -> showRed = v);
+            addToggle(leftX, startY + rowH * 6, colW, "하양 (레드스톤/갑옷거치대)", () -> showWhite, v -> showWhite = v);
 
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§bX-Ray (광석 투시)", showXray), b -> {
-                showXray = !showXray;
-                scannedBlockChunks.clear();
-                if (!showXray) xrayOresByChunk.clear();
-                b.setMessage(toggleLabel("§bX-Ray (광석 투시)", showXray));
-            }).dimensions(rightX, y, w, h).build());
+            // 오른쪽 열: 검정색 단일 선택(라디오) 4종 + ESP + 거리 + 관전
+            addBlackRadio(rightX, startY, colW, "검정: 고득점 기지", BLACK_MODE_HIGH_SCORE);
+            addBlackRadio(rightX, startY + rowH, colW, "검정: 지하 기지 찾기", BLACK_MODE_BEST_BASE);
+            addBlackRadio(rightX, startY + rowH * 2, colW, "검정: 죽은 좌표 안내", BLACK_MODE_DEATH_POS);
+            addBlackRadio(rightX, startY + rowH * 3, colW, "검정: 구조물 안내", BLACK_MODE_STRUCTURES);
 
-            // Row 2: 선(Tracer) / 감지 거리
-            y += stepY;
-            addDrawableChild(ButtonWidget.builder(toggleLabel("선(Tracer) 전체", showTracers), b -> {
-                showTracers = !showTracers;
-                b.setMessage(toggleLabel("선(Tracer) 전체", showTracers));
-            }).dimensions(leftX, y, w, h).build());
+            addToggle(rightX, startY + rowH * 4, colW, "ESP (벽 투시)", () -> showEsp, v -> showEsp = v);
 
-            addDrawableChild(ButtonWidget.builder(radiusLabel(), b -> {
-                if (detectRadius == 12) detectRadius = 16;
-                else if (detectRadius == 16) detectRadius = 24;
-                else if (detectRadius == 24) detectRadius = 32;
-                else detectRadius = 12;
-                scannedBlockChunks.clear();
-                b.setMessage(radiusLabel());
-            }).dimensions(rightX, y, w, h).build());
+            this.addDrawableChild(ButtonWidget.builder(
+                Text.literal("감지 거리: " + detectRadius + " 청크"),
+                btn -> {
+                    if (detectRadius == 12) detectRadius = 16;
+                    else if (detectRadius == 16) detectRadius = 24;
+                    else if (detectRadius == 24) detectRadius = 32;
+                    else detectRadius = 12;
+                    btn.setMessage(Text.literal("감지 거리: " + detectRadius + " 청크"));
+                }
+            ).dimensions(rightX, startY + rowH * 5, colW, 20).build());
 
-            // Row 3: 최적의 지하 기지 찾기 (검정)
-            y += stepY;
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§8[검정] 최적의 지하 기지 찾기", showBestBase), b -> {
-                showBestBase = !showBestBase;
-                b.setMessage(toggleLabel("§8[검정] 최적의 지하 기지 찾기", showBestBase));
-            }).dimensions(leftX, y, fullW, h).build());
-
-            // Row 4: 죽은 좌표 / 구조물
-            y += stepY;
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§8[검정] 죽은 좌표 안내", showDeathPos), b -> {
-                showDeathPos = !showDeathPos;
-                b.setMessage(toggleLabel("§8[검정] 죽은 좌표 안내", showDeathPos));
-            }).dimensions(leftX, y, w, h).build());
-
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§8[검정] 구조물 안내", showStructures), b -> {
-                showStructures = !showStructures;
-                b.setMessage(toggleLabel("§8[검정] 구조물 안내", showStructures));
-            }).dimensions(rightX, y, w, h).build());
-
-            // Row 5: 플레이어 / 희귀+다이아블록
-            y += stepY;
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§6주황 플레이어", showPlayers), b -> {
-                showPlayers = !showPlayers;
-                b.setMessage(toggleLabel("§6주황 플레이어", showPlayers));
-            }).dimensions(leftX, y, w, h).build());
-
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§c빨강 희귀/다이아블록", showRare), b -> {
-                showRare = !showRare;
-                b.setMessage(toggleLabel("§c빨강 희귀/다이아블록", showRare));
-            }).dimensions(rightX, y, w, h).build());
-
-            // Row 6: 레드스톤+수레+거치대 / 상자+셜커
-            y += stepY;
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§f하양 레드스톤/수레/거치대", showRedstone), b -> {
-                showRedstone = !showRedstone;
-                b.setMessage(toggleLabel("§f하양 레드스톤/수레/거치대", showRedstone));
-            }).dimensions(leftX, y, w, h).build());
-
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§d보라 상자/셜커", showChests), b -> {
-                showChests = !showChests;
-                b.setMessage(toggleLabel("§d보라 상자/셜커", showChests));
-            }).dimensions(rightX, y, w, h).build());
-
-            // Row 7: 자란 자수정 / 핵심 소리
-            y += stepY;
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§b파랑 자란 자수정", showAmethyst), b -> {
-                showAmethyst = !showAmethyst;
-                b.setMessage(toggleLabel("§b파랑 자란 자수정", showAmethyst));
-            }).dimensions(leftX, y, w, h).build());
-
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§e노랑 핵심 소리", showPrioritySounds), b -> {
-                showPrioritySounds = !showPrioritySounds;
-                b.setMessage(toggleLabel("§e노랑 핵심 소리", showPrioritySounds));
-            }).dimensions(rightX, y, w, h).build());
-
-            // Row 8: 일반 소리 / 닫기
-            y += stepY;
-            addDrawableChild(ButtonWidget.builder(toggleLabel("§a초록 일반 소리", showGeneralSounds), b -> {
-                showGeneralSounds = !showGeneralSounds;
-                b.setMessage(toggleLabel("§a초록 일반 소리", showGeneralSounds));
-            }).dimensions(leftX, y, w, h).build());
-
-            addDrawableChild(ButtonWidget.builder(Text.literal("닫기"), b -> this.close())
-                    .dimensions(rightX, y, w, h).build());
-
-            // Row 9: 관전 모드 시작 버튼
-            y += stepY + 4;
-            addDrawableChild(ButtonWidget.builder(
-                    Text.literal("§b관전 모드 시작 (본체 고정 / ESC·K 중단)"),
-                    b -> {
-                        MinecraftClient mc = MinecraftClient.getInstance();
-                        mc.setScreen(null);
-                        startFreecam(mc);
+            this.addDrawableChild(ButtonWidget.builder(
+                Text.literal(freecamActive ? "§c관전 모드 종료" : "§b관전 모드 시작 (본체 고정)"),
+                btn -> {
+                    MinecraftClient client = MinecraftClient.getInstance();
+                    this.close();
+                    if (freecamActive) {
+                        stopFreecam(client, true);
+                    } else {
+                        startFreecam(client);
                     }
-            ).dimensions(leftX, y, fullW, 22).build());
+                }
+            ).dimensions(rightX, startY + rowH * 6, colW, 20).build());
+
+            // 하단: 모드 전체 ON/OFF + 닫기
+            addToggle(leftX, startY + rowH * 7 + 6, colW, "모드 전체", () -> modEnabled, v -> modEnabled = v);
+
+            this.addDrawableChild(ButtonWidget.builder(
+                Text.literal("닫기"),
+                btn -> this.close()
+            ).dimensions(rightX, startY + rowH * 7 + 6, colW, 20).build());
         }
 
         @Override
         public void render(DrawContext context, int mouseX, int mouseY, float delta) {
             super.render(context, mouseX, mouseY, delta);
-            context.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 10, 0xFFFFFFFF);
+            context.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 12, 0xFFFFFF);
+        }
+
+        private void addToggle(int x, int y, int w, String label, BooleanSupplier getter, Consumer<Boolean> setter) {
+            this.addDrawableChild(ButtonWidget.builder(
+                Text.literal(label + ": " + (getter.getAsBoolean() ? "§aON" : "§cOFF")),
+                btn -> {
+                    boolean next = !getter.getAsBoolean();
+                    setter.accept(next);
+                    btn.setMessage(Text.literal(label + ": " + (next ? "§aON" : "§cOFF")));
+                }
+            ).dimensions(x, y, w, 20).build());
+        }
+
+        private void addBlackRadio(int x, int y, int w, String label, int modeId) {
+            boolean active = (blackMode == modeId);
+            this.addDrawableChild(ButtonWidget.builder(
+                Text.literal(label + ": " + (active ? "§aON" : "§7OFF")),
+                btn -> {
+                    blackMode = (blackMode == modeId) ? BLACK_MODE_OFF : modeId;
+                    blackChunks.clear();
+                    blackTargets = new ArrayList<>();
+                    if (blackMode == BLACK_MODE_HIGH_SCORE) {
+                        alertedHighScoreChunks.clear();
+                    }
+                    this.clearAndInit();
+                }
+            ).dimensions(x, y, w, 20).build());
         }
 
         @Override
-        public boolean shouldPause() {
-            return false;
+        public void close() {
+            MinecraftClient.getInstance().setScreen(this.parent);
         }
     }
 }
