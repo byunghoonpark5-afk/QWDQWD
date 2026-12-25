@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "basefinder",
-  "version": "${version}",
+  "version": "1.0.0",
   "name": "Anarchy BaseFinder",
   "description": "Client-side base finder with ESP, sound detection, composite score, and freecam.",
   "authors": ["User"],
