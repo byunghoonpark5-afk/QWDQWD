@@ -1,24 +1,21 @@
 {
   "schemaVersion": 1,
   "id": "basefinder",
-  "version": "1.0.0",
+  "version": "${version}",
   "name": "Anarchy BaseFinder",
-  "description": "상자 밀집 청크(보라), 소리 다발 청크(초록), 상자/피스톤/발소리 집중 청크(노랑) 탐지 모드",
-  "authors": [
-    "AnarchyPlayer"
-  ],
+  "description": "Client-side base finder with ESP, sound detection, composite score, and freecam.",
+  "authors": ["User"],
+  "contact": {},
+  "license": "MIT",
   "environment": "client",
   "entrypoints": {
     "client": [
       "com.anarchy.basefinder.BaseFinderClient"
     ]
   },
-  "mixins": [
-    "basefinder.mixins.json"
-  ],
   "depends": {
-    "fabricloader": ">=0.18.4",
-    "minecraft": "~1.21.11",
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
     "java": ">=21",
     "fabric-api": "*"
   }
