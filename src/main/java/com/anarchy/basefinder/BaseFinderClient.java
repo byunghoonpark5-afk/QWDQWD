@@ -6,11 +6,14 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+import net.minecraft.block.AbstractBannerBlock;
+import net.minecraft.block.AbstractSignBlock;
 import net.minecraft.block.BedBlock;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.ShulkerBoxBlock;
+import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
@@ -55,6 +58,8 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -65,14 +70,15 @@ import java.util.function.Consumer;
 
 public class BaseFinderClient implements ClientModInitializer, SoundInstanceListener {
 
-    // ===== 임계값 및 상수 =====
+    // ===== 임계값 및 성능 상수 =====
     private static final int CHEST_THRESHOLD = 3;
     private static final int GENERAL_SOUND_THRESHOLD = 12;
     private static final int PRIORITY_SOUND_THRESHOLD = 5;
     private static final long SOUND_WINDOW_MS = 45_000L;
-    private static final int HIGH_SCORE_THRESHOLD = 20;
+    private static final int HIGH_SCORE_THRESHOLD = 14;
     private static final int MAX_TARGETS_PER_TYPE = 32;
-    private static final int SCAN_INTERVAL_TICKS = 20;
+    private static final int FAST_SCAN_INTERVAL_TICKS = 20;
+    private static final int SLOW_CHUNKS_PER_TICK = 2; // 일반 블록은 틱당 2청크만 분산 스캔 (렉 제거)
 
     // ===== 검정색 단일 선택(라디오) 모드 =====
     public static final int BLACK_MODE_OFF = 0;
@@ -98,6 +104,25 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
     private static KeyBinding menuKey;
     private static KeyBinding toggleKey;
 
+    // ===== 일반 블록 청크 캐시 (한 번 스캔한 청크는 다시 전체 스캔 안 함) =====
+    private static class CachedBlockScan {
+        final List<Vec3d> blueTargets = new ArrayList<>();
+        final List<Vec3d> redTargets = new ArrayList<>();
+        final List<Vec3d> whiteTargets = new ArrayList<>();
+        final List<Vec3d> structureTargets = new ArrayList<>();
+        int whiteCount = 0;
+        int undergroundWhiteCount = 0;
+        int negYHighValCount = 0;
+        int negYMidValCount = 0;
+        int negYWhiteCount = 0;
+        Vec3d bestUndergroundAnchor = null;
+        Vec3d negYAnchor = null;
+    }
+
+    private static final Map<ChunkPos, CachedBlockScan> blockScanCache = new ConcurrentHashMap<>();
+    private static final Deque<ChunkPos> pendingBlockScans = new ArrayDeque<>();
+    private static final Set<ChunkPos> queuedBlockScans = ConcurrentHashMap.newKeySet();
+
     // ===== 사운드 및 감지 데이터 =====
     private static final Map<ChunkPos, Deque<Long>> generalSounds = new ConcurrentHashMap<>();
     private static final Map<ChunkPos, Deque<Long>> prioritySounds = new ConcurrentHashMap<>();
@@ -118,7 +143,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
     private static volatile Set<ChunkPos> blackChunks = ConcurrentHashMap.newKeySet();
     private static final Set<ChunkPos> alertedHighScoreChunks = ConcurrentHashMap.newKeySet();
 
-    // ===== 죽은 좌표 자체 기록 (서버 동기화 보조) =====
+    // ===== 죽은 좌표 자체 기록 =====
     private static Vec3d lastClientDeathPos = null;
     private static String lastClientDeathDim = null;
     private static boolean wasPlayerAlive = true;
@@ -158,7 +183,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             }
         });
 
-        // 틱 끝: 키 처리, 관전 카메라 이동, 청크 스캔
+        // 틱 끝: 키 처리, 관전 이동, 분산 캐시 스캔, 초고속 BlockEntity 스캔
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (client.player == null || client.world == null) {
                 if (freecamActive) {
@@ -189,7 +214,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             }
             wasPlayerAlive = alive;
 
-            // K 키 처리: 관전 중이면 관전 종료, 아니면 모드 ON/OFF
+            // K 키: 관전 종료 또는 모드 ON/OFF
             while (toggleKey.wasPressed()) {
                 if (freecamActive) {
                     stopFreecam(client, true);
@@ -202,7 +227,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 }
             }
 
-            // J 키 처리: 설정 메뉴 열기
+            // J 키: 설정 화면 열기
             while (menuKey.wasPressed()) {
                 if (freecamActive) {
                     stopFreecam(client, false);
@@ -219,14 +244,19 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 }
             }
 
-            // 주기적 청크 스캔
             tickCounter++;
-            if (modEnabled && tickCounter % SCAN_INTERVAL_TICKS == 0) {
-                scanLoadedChunks(client);
+            if (modEnabled) {
+                // 매 틱마다 최대 2개 청크만 일반 블록 캐시 스캔 (렉 방지)
+                processIncrementalBlockScans(client);
+
+                // 1초마다 초고속 BlockEntity + 엔티티 + 3x3 고득점 집계
+                if (tickCounter % FAST_SCAN_INTERVAL_TICKS == 0) {
+                    runFastBlockEntityScan(client);
+                }
             }
         });
 
-        // 월드 렌더링 (물/유리 뒤에서도 가려지지 않도록 WorldRenderEvents.LAST 사용)
+        // 월드 렌더링 (물/유리 뒤에서도 가려지지 않도록 LAST 사용)
         WorldRenderEvents.LAST.register(this::onWorldRender);
     }
 
@@ -294,7 +324,6 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
 
         suppressPlayerMovement(client);
 
-        // 마우스 시선은 플레이어 회전을 따라가되 본체는 고정
         freecamYaw = client.player.getYaw();
         freecamPitch = client.player.getPitch();
 
@@ -329,7 +358,6 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             freecamZ += (dz / len) * speed;
         }
 
-        // 깜박임 방지: 이전 프레임 좌표/회전을 정확히 기록한 뒤 새 좌표 설정
         freecamEntity.prevX = freecamEntity.getX();
         freecamEntity.prevY = freecamEntity.getY();
         freecamEntity.prevZ = freecamEntity.getZ();
@@ -369,7 +397,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             double hDistSq = Math.pow(sx - client.player.getX(), 2) + Math.pow(sz - client.player.getZ(), 2);
             double vDist = Math.abs(sy - client.player.getY());
             if (hDistSq <= 3.5 * 3.5 && vDist <= 3.0) {
-                return; // 본인 발소리 제외
+                return;
             }
         }
 
@@ -409,8 +437,93 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         }
     }
 
-    // ===== 청크 & 엔티티 스캔 (ChunkSection 최적화 적용) =====
-    private static void scanLoadedChunks(MinecraftClient client) {
+    // ===== 분산 일반 블록 캐시 스캔 (틱당 2청크만 처리 → 렉 0) =====
+    private static void processIncrementalBlockScans(MinecraftClient client) {
+        World world = client.world;
+        if (world == null || pendingBlockScans.isEmpty()) return;
+
+        int minY = world.getBottomY();
+        BlockPos.Mutable mpos = new BlockPos.Mutable();
+        int processed = 0;
+
+        while (processed < SLOW_CHUNKS_PER_TICK && !pendingBlockScans.isEmpty()) {
+            ChunkPos cp = pendingBlockScans.pollFirst();
+            queuedBlockScans.remove(cp);
+            if (blockScanCache.containsKey(cp)) continue;
+
+            WorldChunk chunk = client.world.getChunkManager().getWorldChunk(cp.x, cp.z);
+            if (chunk == null) continue;
+
+            CachedBlockScan cached = new CachedBlockScan();
+            int baseX = cp.getStartX();
+            int baseZ = cp.getStartZ();
+            ChunkSection[] sections = chunk.getSectionArray();
+
+            for (int si = 0; si < sections.length; si++) {
+                ChunkSection section = sections[si];
+                if (section == null || section.isEmpty()) continue;
+                int sectionBottomY = minY + (si * 16);
+
+                for (int ly = 0; ly < 16; ly++) {
+                    int y = sectionBottomY + ly;
+                    boolean isNegY = (y < 0);
+
+                    for (int lx = 0; lx < 16; lx++) {
+                        for (int lz = 0; lz < 16; lz++) {
+                            BlockState state = section.getBlockState(lx, ly, lz);
+                            if (state.isAir()) continue;
+                            Block b = state.getBlock();
+
+                            // BlockEntity가 아닌 일반 블록만 캐시 스캔
+                            if (b == Blocks.AMETHYST_CLUSTER) {
+                                cached.blueTargets.add(new Vec3d(baseX + lx + 0.5, y + 0.5, baseZ + lz + 0.5));
+                            } else if (isRedBlock(b)) {
+                                Vec3d p = new Vec3d(baseX + lx + 0.5, y + 0.5, baseZ + lz + 0.5);
+                                cached.redTargets.add(p);
+                                if (isNegY && (b == Blocks.RESPAWN_ANCHOR || b == Blocks.DIAMOND_BLOCK)) {
+                                    cached.negYHighValCount++;
+                                    cached.negYAnchor = p;
+                                }
+                            } else if (isNonEntityWhiteBlock(b)) {
+                                mpos.set(baseX + lx, y, baseZ + lz);
+                                Vec3d p = new Vec3d(baseX + lx + 0.5, y + 0.5, baseZ + lz + 0.5);
+                                cached.whiteCount++;
+                                cached.whiteTargets.add(p);
+                                if (!world.isSkyVisible(mpos.up())) {
+                                    cached.undergroundWhiteCount++;
+                                    if (cached.bestUndergroundAnchor == null) cached.bestUndergroundAnchor = p;
+                                }
+                                if (isNegY) {
+                                    cached.negYWhiteCount++;
+                                    if (cached.negYAnchor == null) cached.negYAnchor = p;
+                                }
+                            } else if (b == Blocks.NETHER_PORTAL) {
+                                if (isNegY) {
+                                    Vec3d p = new Vec3d(baseX + lx + 0.5, y + 0.5, baseZ + lz + 0.5);
+                                    cached.negYHighValCount++;
+                                    cached.negYAnchor = p;
+                                }
+                            } else if (isNonEntityMidBaseBlock(b)) {
+                                if (isNegY) {
+                                    Vec3d p = new Vec3d(baseX + lx + 0.5, y + 0.5, baseZ + lz + 0.5);
+                                    cached.negYMidValCount++;
+                                    if (cached.negYAnchor == null) cached.negYAnchor = p;
+                                }
+                            } else if (b == Blocks.END_PORTAL_FRAME) {
+                                cached.structureTargets.add(new Vec3d(baseX + lx + 0.5, y + 0.5, baseZ + lz + 0.5));
+                            }
+                        }
+                    }
+                }
+            }
+
+            blockScanCache.put(cp, cached);
+            processed++;
+        }
+    }
+
+    // ===== 초고속 BlockEntity + 엔티티 + 3x3 음수 Y 고득점 기지 집계 =====
+    private static void runFastBlockEntityScan(MinecraftClient client) {
         World world = client.world;
         PlayerEntity self = client.player;
         if (world == null || self == null) return;
@@ -422,6 +535,16 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         int radius = Math.min(detectRadius, client.options.getViewDistance().getValue() + 2);
         int minY = world.getBottomY();
         int maxY = minY + world.getHeight() - 1;
+
+        // 너무 멀어진 캐시 정리 (메모리 절약)
+        int evictDist = radius + 8;
+        Iterator<ChunkPos> cacheIt = blockScanCache.keySet().iterator();
+        while (cacheIt.hasNext()) {
+            ChunkPos cp = cacheIt.next();
+            if (Math.abs(cp.x - center.x) > evictDist || Math.abs(cp.z - center.z) > evictDist) {
+                cacheIt.remove();
+            }
+        }
 
         Map<ChunkPos, Integer> nextPurpleChunks = new ConcurrentHashMap<>();
         Set<ChunkPos> nextBlueChunks = ConcurrentHashMap.newKeySet();
@@ -446,10 +569,12 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         }
 
         // 2. 엔티티 스캔 (마인카트, 갑옷 거치대, 농장/기지 엔티티)
-        Map<ChunkPos, Integer> whiteEntityCount = new ConcurrentHashMap<>();
-        Map<ChunkPos, Integer> undergroundWhiteEntityCount = new ConcurrentHashMap<>();
-        Map<ChunkPos, Integer> farmEntityCount = new ConcurrentHashMap<>();
-        Map<ChunkPos, Vec3d> chunkAnchorPos = new ConcurrentHashMap<>();
+        Map<ChunkPos, Integer> whiteEntityCount = new HashMap<>();
+        Map<ChunkPos, Integer> undergroundWhiteEntityCount = new HashMap<>();
+        Map<ChunkPos, Integer> negYFarmEntityCount = new HashMap<>();
+        Map<ChunkPos, Integer> negYWhiteEntityCount = new HashMap<>();
+        Map<ChunkPos, Vec3d> entityUndergroundAnchor = new HashMap<>();
+        Map<ChunkPos, Vec3d> entityNegYAnchor = new HashMap<>();
 
         Box scanBox = new Box(
             (center.x - radius) * 16.0, minY, (center.z - radius) * 16.0,
@@ -459,22 +584,36 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         for (Entity e : entities) {
             ChunkPos cp = e.getChunkPos();
             Vec3d ep = new Vec3d(e.getX(), e.getY() + 0.5, e.getZ());
+            boolean isNegY = e.getY() < 0.0;
+
             if (e instanceof AbstractMinecartEntity || e instanceof ArmorStandEntity) {
                 nextWhiteChunks.add(cp);
                 nextWhiteTargets.add(ep);
                 whiteEntityCount.merge(cp, 1, Integer::sum);
                 if (!world.isSkyVisible(e.getBlockPos().up())) {
                     undergroundWhiteEntityCount.merge(cp, 1, Integer::sum);
+                    entityUndergroundAnchor.putIfAbsent(cp, ep);
                 }
-                chunkAnchorPos.putIfAbsent(cp, ep);
+                if (isNegY) {
+                    negYWhiteEntityCount.merge(cp, 1, Integer::sum);
+                    entityNegYAnchor.putIfAbsent(cp, ep);
+                }
             } else if (e instanceof VillagerEntity || e instanceof ItemFrameEntity || e instanceof AnimalEntity) {
-                farmEntityCount.merge(cp, 1, Integer::sum);
-                chunkAnchorPos.putIfAbsent(cp, ep);
+                if (isNegY) {
+                    negYFarmEntityCount.merge(cp, 1, Integer::sum);
+                    entityNegYAnchor.putIfAbsent(cp, ep);
+                }
             }
         }
 
-        // 3. 로드된 청크 블록 스캔 (빈 공기 섹션 건너뛰어 렉 최소화)
-        BlockPos.Mutable mpos = new BlockPos.Mutable();
+        // 3. 청크별 초고속 BlockEntity 스캔 + 캐시 병합 (Y < 0 점수 기록)
+        Map<ChunkPos, Integer> chunkNegYScore = new HashMap<>();
+        Map<ChunkPos, Integer> chunkNegYCatMask = new HashMap<>();
+        Map<ChunkPos, Vec3d> chunkNegYAnchor = new HashMap<>();
+        Map<ChunkPos, Integer> chunkNegYChest = new HashMap<>();
+        Map<ChunkPos, Integer> chunkNegYShulker = new HashMap<>();
+        Map<ChunkPos, Integer> chunkNegYHigh = new HashMap<>();
+
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
                 int cx = center.x + dx;
@@ -483,96 +622,155 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 if (chunk == null) continue;
 
                 ChunkPos cp = chunk.getPos();
+
+                // 아직 일반 블록 캐시가 없으면 백그라운드 큐에 등록
+                CachedBlockScan cached = blockScanCache.get(cp);
+                if (cached == null && queuedBlockScans.add(cp)) {
+                    pendingBlockScans.addLast(cp);
+                }
+
                 int chestCount = 0;
                 int undergroundChestCount = 0;
                 int whiteCount = whiteEntityCount.getOrDefault(cp, 0);
                 int undergroundWhiteCount = undergroundWhiteEntityCount.getOrDefault(cp, 0);
-                int highValCount = 0;
-                int midValCount = 0;
+                Vec3d bestUndergroundAnchor = entityUndergroundAnchor.get(cp);
 
-                Vec3d bestBaseAnchor = chunkAnchorPos.get(cp);
-                Vec3d highScoreAnchor = chunkAnchorPos.get(cp);
+                // Y < 0 고득점 기지 집계 변수
+                int negYScore = 0;
+                int negYCatMask = 0;
+                int negYChest = 0;
+                int negYShulker = 0;
+                int negYHigh = 0;
+                Vec3d negYAnchor = entityNegYAnchor.get(cp);
 
-                int baseX = cp.getStartX();
-                int baseZ = cp.getStartZ();
-                ChunkSection[] sections = chunk.getSectionArray();
+                int negYFarm = negYFarmEntityCount.getOrDefault(cp, 0);
+                if (negYFarm > 0) {
+                    negYScore += Math.min(negYFarm * 2, 10);
+                    negYCatMask |= 1 << 4;
+                }
+                int negYWhiteEnt = negYWhiteEntityCount.getOrDefault(cp, 0);
+                if (negYWhiteEnt > 0) {
+                    negYScore += Math.min(negYWhiteEnt * 2, 10);
+                    negYCatMask |= 1 << 3;
+                }
 
-                for (int si = 0; si < sections.length; si++) {
-                    ChunkSection section = sections[si];
-                    if (section == null || section.isEmpty()) continue;
-                    int sectionBottomY = minY + (si * 16);
+                // A. 초고속 BlockEntity 스캔 (청크당 0~10개만 확인!)
+                for (BlockEntity be : chunk.getBlockEntities().values()) {
+                    BlockPos pos = be.getPos();
+                    Block b = be.getCachedState().getBlock();
+                    Vec3d p = Vec3d.ofCenter(pos);
+                    boolean isNegY = (pos.getY() < 0);
 
-                    for (int ly = 0; ly < 16; ly++) {
-                        int y = sectionBottomY + ly;
-                        for (int lx = 0; lx < 16; lx++) {
-                            for (int lz = 0; lz < 16; lz++) {
-                                BlockState state = section.getBlockState(lx, ly, lz);
-                                if (state.isAir()) continue;
-                                Block b = state.getBlock();
-
-                                // 보라색: 상자/통/셜커
-                                if (isStorageBlock(b)) {
-                                    mpos.set(baseX + lx, y, baseZ + lz);
-                                    chestCount++;
-                                    Vec3d p = Vec3d.ofCenter(mpos);
-                                    nextPurpleTargets.add(p);
-                                    if (highScoreAnchor == null) highScoreAnchor = p;
-                                    if (!world.isSkyVisible(mpos.up())) {
-                                        undergroundChestCount++;
-                                        if (bestBaseAnchor == null) bestBaseAnchor = p;
-                                    }
-                                }
-                                // 하늘색: 자수정 군집
-                                else if (b == Blocks.AMETHYST_CLUSTER) {
-                                    mpos.set(baseX + lx, y, baseZ + lz);
-                                    nextBlueChunks.add(cp);
-                                    nextBlueTargets.add(Vec3d.ofCenter(mpos));
-                                }
-                                // 빨강색: 희귀/기지 블록 (다이아 블록 포함)
-                                else if (isRedBlock(b)) {
-                                    mpos.set(baseX + lx, y, baseZ + lz);
-                                    nextRedChunks.add(cp);
-                                    Vec3d p = Vec3d.ofCenter(mpos);
-                                    nextRedTargets.add(p);
-                                    if (b == Blocks.RESPAWN_ANCHOR || b == Blocks.DIAMOND_BLOCK) {
-                                        highValCount++;
-                                        highScoreAnchor = p;
-                                    }
-                                }
-                                // 하양색: 레드스톤/레일
-                                else if (isWhiteBlock(b)) {
-                                    mpos.set(baseX + lx, y, baseZ + lz);
-                                    whiteCount++;
-                                    nextWhiteChunks.add(cp);
-                                    Vec3d p = Vec3d.ofCenter(mpos);
-                                    nextWhiteTargets.add(p);
-                                    if (highScoreAnchor == null) highScoreAnchor = p;
-                                    if (!world.isSkyVisible(mpos.up())) {
-                                        undergroundWhiteCount++;
-                                        if (bestBaseAnchor == null) bestBaseAnchor = p;
-                                    }
-                                }
-                                // 고득점 기지 핵심 블록 (+10점)
-                                else if (isHighValueBaseBlock(b)) {
-                                    mpos.set(baseX + lx, y, baseZ + lz);
-                                    highValCount++;
-                                    highScoreAnchor = Vec3d.ofCenter(mpos);
-                                }
-                                // 고득점 기지 보조 블록 (+5점)
-                                else if (isMidValueBaseBlock(b)) {
-                                    mpos.set(baseX + lx, y, baseZ + lz);
-                                    midValCount++;
-                                    if (highScoreAnchor == null) highScoreAnchor = Vec3d.ofCenter(mpos);
-                                }
-
-                                // 검정 모드 4: 구조물 안내
-                                if (blackMode == BLACK_MODE_STRUCTURES && isStructureBlock(b)) {
-                                    mpos.set(baseX + lx, y, baseZ + lz);
-                                    nextBlackChunks.add(cp);
-                                    nextBlackTargets.add(Vec3d.ofCenter(mpos));
-                                }
+                    // 보라색: 상자/통/셜커
+                    if (isStorageBlock(b)) {
+                        chestCount++;
+                        nextPurpleTargets.add(p);
+                        if (!world.isSkyVisible(pos.up())) {
+                            undergroundChestCount++;
+                            if (bestUndergroundAnchor == null) bestUndergroundAnchor = p;
+                        }
+                        if (isNegY) {
+                            if (b instanceof ShulkerBoxBlock) {
+                                negYShulker++;
+                                negYScore += 10;
+                                negYCatMask |= 1 << 1;
+                                negYAnchor = p;
+                            } else {
+                                negYChest++;
+                                negYScore += 3;
+                                negYCatMask |= 1 << 0;
+                                if (negYAnchor == null) negYAnchor = p;
                             }
                         }
+                    }
+                    // 하양색 BlockEntity (호퍼, 발사기, 공급기, 비교기, 스컬크 센서, 제작기)
+                    else if (isEntityWhiteBlock(b)) {
+                        whiteCount++;
+                        nextWhiteChunks.add(cp);
+                        nextWhiteTargets.add(p);
+                        if (!world.isSkyVisible(pos.up())) {
+                            undergroundWhiteCount++;
+                            if (bestUndergroundAnchor == null) bestUndergroundAnchor = p;
+                        }
+                        if (isNegY) {
+                            negYScore += 2;
+                            negYCatMask |= 1 << 3;
+                            if (negYAnchor == null) negYAnchor = p;
+                        }
+                    }
+                    // 고득점 핵심 BlockEntity (엔더상자, 인챈트대, 신호기)
+                    else if (b == Blocks.ENDER_CHEST || b == Blocks.ENCHANTING_TABLE || b == Blocks.BEACON) {
+                        if (isNegY) {
+                            negYHigh++;
+                            negYScore += 12;
+                            negYCatMask |= 1 << 1;
+                            negYAnchor = p;
+                        }
+                    }
+                    // 플레이어 표지판/현수막 (+6점)
+                    else if (b instanceof AbstractSignBlock || b instanceof AbstractBannerBlock) {
+                        if (isNegY) {
+                            negYHigh++;
+                            negYScore += 6;
+                            negYCatMask |= 1 << 2;
+                            if (negYAnchor == null) negYAnchor = p;
+                        }
+                    }
+                    // 화로/양조기/침대/모닥불 (+5점)
+                    else if (isEntityMidBaseBlock(b)) {
+                        if (isNegY) {
+                            negYScore += 5;
+                            negYCatMask |= 1 << 2;
+                            if (negYAnchor == null) negYAnchor = p;
+                        }
+                    }
+
+                    // 검정 모드 4: 구조물 BlockEntity
+                    if (blackMode == BLACK_MODE_STRUCTURES && isEntityStructureBlock(b)) {
+                        nextBlackChunks.add(cp);
+                        nextBlackTargets.add(p);
+                    }
+                }
+
+                // B. 일반 블록 캐시 병합 (이미 스캔된 청크만 O(1)로 합산)
+                if (cached != null) {
+                    if (!cached.blueTargets.isEmpty()) {
+                        nextBlueChunks.add(cp);
+                        nextBlueTargets.addAll(cached.blueTargets);
+                    }
+                    if (!cached.redTargets.isEmpty()) {
+                        nextRedChunks.add(cp);
+                        nextRedTargets.addAll(cached.redTargets);
+                    }
+                    if (!cached.whiteTargets.isEmpty()) {
+                        nextWhiteChunks.add(cp);
+                        nextWhiteTargets.addAll(cached.whiteTargets);
+                    }
+                    whiteCount += cached.whiteCount;
+                    undergroundWhiteCount += cached.undergroundWhiteCount;
+                    if (bestUndergroundAnchor == null) {
+                        bestUndergroundAnchor = cached.bestUndergroundAnchor;
+                    }
+                    if (blackMode == BLACK_MODE_STRUCTURES && !cached.structureTargets.isEmpty()) {
+                        nextBlackChunks.add(cp);
+                        nextBlackTargets.addAll(cached.structureTargets);
+                    }
+
+                    if (cached.negYHighValCount > 0) {
+                        negYHigh += cached.negYHighValCount;
+                        negYScore += cached.negYHighValCount * 12;
+                        negYCatMask |= 1 << 1;
+                        if (cached.negYAnchor != null) negYAnchor = cached.negYAnchor;
+                    }
+                    if (cached.negYMidValCount > 0) {
+                        negYScore += cached.negYMidValCount * 5;
+                        negYCatMask |= 1 << 2;
+                        if (negYAnchor == null) negYAnchor = cached.negYAnchor;
+                    }
+                    if (cached.negYWhiteCount > 0) {
+                        negYScore += Math.min(cached.negYWhiteCount * 2, 16);
+                        negYCatMask |= 1 << 3;
+                        if (negYAnchor == null) negYAnchor = cached.negYAnchor;
                     }
                 }
 
@@ -580,37 +778,21 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                     nextPurpleChunks.put(cp, chestCount);
                 }
 
-                // 검정 모드 1: 고득점 기지 (복합 점수 >= 20)
-                if (blackMode == BLACK_MODE_HIGH_SCORE) {
-                    int farmEntities = farmEntityCount.getOrDefault(cp, 0);
-                    int score = (highValCount * 10)
-                        + (midValCount * 5)
-                        + (chestCount * 3)
-                        + (whiteCount * 2)
-                        + (farmEntities * 2);
-
-                    if (score >= HIGH_SCORE_THRESHOLD) {
-                        nextBlackChunks.add(cp);
-                        Vec3d anchor = highScoreAnchor != null
-                            ? highScoreAnchor
-                            : new Vec3d(cp.getStartX() + 8.5, self.getY(), cp.getStartZ() + 8.5);
-                        nextBlackTargets.add(anchor);
-
-                        if (alertedHighScoreChunks.add(cp)) {
-                            self.sendMessage(Text.literal(String.format(
-                                "§8[고득점 기지 발견!] §f점수 §e%d점 §7| 좌표 §bX:%d Y:%d Z:%d §7(상자:%d, 레드스톤:%d)",
-                                score, (int) anchor.x, (int) anchor.y, (int) anchor.z, chestCount, whiteCount
-                            )), false);
-                            self.playSound(SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.2f);
-                        }
-                    }
+                if (negYScore > 0 && negYAnchor != null && negYAnchor.y < 0.0) {
+                    chunkNegYScore.put(cp, negYScore);
+                    chunkNegYCatMask.put(cp, negYCatMask);
+                    chunkNegYAnchor.put(cp, negYAnchor);
+                    chunkNegYChest.put(cp, negYChest);
+                    chunkNegYShulker.put(cp, negYShulker);
+                    chunkNegYHigh.put(cp, negYHigh);
                 }
+
                 // 검정 모드 2: 지하 기지 찾기 (하늘 덮임 + 상자 5개 이상 또는 하양 10개 이상)
-                else if (blackMode == BLACK_MODE_BEST_BASE) {
+                if (blackMode == BLACK_MODE_BEST_BASE) {
                     if (undergroundChestCount >= 5 || undergroundWhiteCount >= 10) {
                         nextBlackChunks.add(cp);
-                        Vec3d anchor = bestBaseAnchor != null
-                            ? bestBaseAnchor
+                        Vec3d anchor = bestUndergroundAnchor != null
+                            ? bestUndergroundAnchor
                             : new Vec3d(cp.getStartX() + 8.5, self.getY(), cp.getStartZ() + 8.5);
                         nextBlackTargets.add(anchor);
                     }
@@ -618,7 +800,54 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             }
         }
 
-        // 검정 모드 3: 죽은 좌표 안내
+        // 4. 검정 모드 1: 3x3 청크 합산 고득점 기지 (무조건 Y < 0 인 기지만 알림!)
+        if (blackMode == BLACK_MODE_HIGH_SCORE) {
+            for (Map.Entry<ChunkPos, Vec3d> entry : chunkNegYAnchor.entrySet()) {
+                ChunkPos cp = entry.getKey();
+                Vec3d anchor = entry.getValue();
+                if (anchor == null || anchor.y >= 0.0) continue; // Y < 0 필수 조건
+
+                int clusterScore = 0;
+                int clusterCatMask = 0;
+                int clusterChests = 0;
+                int clusterShulkers = 0;
+                int clusterHigh = 0;
+
+                for (int ox = -1; ox <= 1; ox++) {
+                    for (int oz = -1; oz <= 1; oz++) {
+                        ChunkPos ncp = new ChunkPos(cp.x + ox, cp.z + oz);
+                        clusterScore += chunkNegYScore.getOrDefault(ncp, 0);
+                        clusterCatMask |= chunkNegYCatMask.getOrDefault(ncp, 0);
+                        clusterChests += chunkNegYChest.getOrDefault(ncp, 0);
+                        clusterShulkers += chunkNegYShulker.getOrDefault(ncp, 0);
+                        clusterHigh += chunkNegYHigh.getOrDefault(ncp, 0);
+                    }
+                }
+
+                // 2종류 이상 기지 요소가 섞여 있으면 조합 보너스 +6점
+                if (Integer.bitCount(clusterCatMask) >= 2) {
+                    clusterScore += 6;
+                }
+
+                if (clusterScore >= HIGH_SCORE_THRESHOLD) {
+                    nextBlackChunks.add(cp);
+                    nextBlackTargets.add(anchor);
+
+                    if (!isNearbyAlreadyAlerted(cp)) {
+                        alertedHighScoreChunks.add(cp);
+                        int dist = (int) Math.round(anchor.distanceTo(refPos));
+                        self.sendMessage(Text.literal(String.format(
+                            "§8[고득점 지하 기지!] §e%d점 §7| 거리 §a%dm §7| §bX:%d Y:%d Z:%d §7(상자:%d, 셜커:%d, 핵심:%d)",
+                            clusterScore, dist, (int) anchor.x, (int) anchor.y, (int) anchor.z,
+                            clusterChests, clusterShulkers, clusterHigh
+                        )), false);
+                        self.playSound(SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.2f);
+                    }
+                }
+            }
+        }
+
+        // 5. 검정 모드 3: 죽은 좌표 안내
         if (blackMode == BLACK_MODE_DEATH_POS) {
             Vec3d deathTarget = null;
             Optional<GlobalPos> lastDeathOpt = self.getLastDeathPos();
@@ -638,7 +867,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             }
         }
 
-        // 거리순 정렬 및 상한 적용
+        // 결과 반영
         purpleChunks.clear(); purpleChunks.putAll(nextPurpleChunks);
         blueChunks.clear(); blueChunks.addAll(nextBlueChunks);
         orangeChunks.clear(); orangeChunks.addAll(nextOrangeChunks);
@@ -652,6 +881,15 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         redTargets = keepNearest(nextRedTargets, refPos, MAX_TARGETS_PER_TYPE);
         whiteTargets = keepNearest(nextWhiteTargets, refPos, MAX_TARGETS_PER_TYPE);
         blackTargets = keepNearest(nextBlackTargets, refPos, MAX_TARGETS_PER_TYPE);
+    }
+
+    private static boolean isNearbyAlreadyAlerted(ChunkPos cp) {
+        for (ChunkPos alerted : alertedHighScoreChunks) {
+            if (Math.abs(alerted.x - cp.x) <= 2 && Math.abs(alerted.z - cp.z) <= 2) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static List<Vec3d> keepNearest(List<Vec3d> list, Vec3d origin, int limit) {
@@ -675,63 +913,65 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             || b == Blocks.DIAMOND_BLOCK;
     }
 
-    private static boolean isWhiteBlock(Block b) {
+    private static boolean isEntityWhiteBlock(Block b) {
+        return b == Blocks.COMPARATOR
+            || b == Blocks.HOPPER
+            || b == Blocks.DROPPER
+            || b == Blocks.DISPENSER
+            || b == Blocks.SCULK_SENSOR
+            || b == Blocks.CALIBRATED_SCULK_SENSOR
+            || b == Blocks.CRAFTER;
+    }
+
+    private static boolean isNonEntityWhiteBlock(Block b) {
         return b == Blocks.REDSTONE_WIRE
             || b == Blocks.REDSTONE_BLOCK
             || b == Blocks.REDSTONE_TORCH
             || b == Blocks.REDSTONE_WALL_TORCH
             || b == Blocks.REPEATER
-            || b == Blocks.COMPARATOR
             || b == Blocks.PISTON
             || b == Blocks.STICKY_PISTON
             || b == Blocks.OBSERVER
-            || b == Blocks.HOPPER
-            || b == Blocks.DROPPER
-            || b == Blocks.DISPENSER
             || b == Blocks.REDSTONE_LAMP
             || b == Blocks.TARGET
-            || b == Blocks.SCULK_SENSOR
-            || b == Blocks.CALIBRATED_SCULK_SENSOR
-            || b == Blocks.CRAFTER
             || b == Blocks.RAIL
             || b == Blocks.POWERED_RAIL
             || b == Blocks.DETECTOR_RAIL
             || b == Blocks.ACTIVATOR_RAIL;
     }
 
-    private static boolean isHighValueBaseBlock(Block b) {
-        return b == Blocks.NETHER_PORTAL
-            || b == Blocks.ENCHANTING_TABLE
-            || b == Blocks.ENDER_CHEST
-            || b == Blocks.BEACON
-            || b == Blocks.RESPAWN_ANCHOR;
-    }
-
-    private static boolean isMidValueBaseBlock(Block b) {
-        return b == Blocks.ANVIL
-            || b == Blocks.CHIPPED_ANVIL
-            || b == Blocks.DAMAGED_ANVIL
-            || b == Blocks.BREWING_STAND
+    private static boolean isEntityMidBaseBlock(Block b) {
+        return b == Blocks.BREWING_STAND
             || b == Blocks.FURNACE
             || b == Blocks.BLAST_FURNACE
             || b == Blocks.SMOKER
-            || b == Blocks.CRAFTING_TABLE
-            || b == Blocks.SMITHING_TABLE
-            || b == Blocks.GRINDSTONE
-            || b == Blocks.STONECUTTER
+            || b == Blocks.CAMPFIRE
+            || b == Blocks.SOUL_CAMPFIRE
             || b instanceof BedBlock;
     }
 
-    private static boolean isStructureBlock(Block b) {
+    private static boolean isNonEntityMidBaseBlock(Block b) {
+        return b == Blocks.ANVIL
+            || b == Blocks.CHIPPED_ANVIL
+            || b == Blocks.DAMAGED_ANVIL
+            || b == Blocks.CRAFTING_TABLE
+            || b == Blocks.SMITHING_TABLE
+            || b == Blocks.GRINDSTONE
+            || b == Blocks.STONECUTTER;
+    }
+
+    private static boolean isEntityStructureBlock(Block b) {
         return b == Blocks.SPAWNER
             || b == Blocks.TRIAL_SPAWNER
             || b == Blocks.VAULT
-            || b == Blocks.END_PORTAL_FRAME
             || b == Blocks.SCULK_SHRIEKER
             || b == Blocks.BELL;
     }
 
     private static void clearAllData() {
+        blockScanCache.clear();
+        pendingBlockScans.clear();
+        queuedBlockScans.clear();
         generalSounds.clear();
         prioritySounds.clear();
         lastGeneralSoundPos.clear();
@@ -787,7 +1027,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         RenderSystem.disableCull();
         RenderSystem.setShader(GameRenderer::getPositionColorProgram);
 
-        // 1. 채워진 면 렌더링 (청크 하이라이트 + ESP 박스)
+        // 1. 채워진 면 렌더링
         BufferBuilder fillBuf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
 
         if (showPurple) {
@@ -857,7 +1097,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             BufferRenderer.drawWithGlobalProgram(builtFill);
         }
 
-        // 2. 선 렌더링 (ESP 테두리 + 트레이서 안내선)
+        // 2. 선 렌더링
         RenderSystem.lineWidth(2.0f);
         BufferBuilder lineBuf = Tessellator.getInstance().begin(VertexFormat.DrawMode.DEBUG_LINES, VertexFormats.POSITION_COLOR);
 
@@ -885,7 +1125,6 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             BufferRenderer.drawWithGlobalProgram(builtLines);
         }
 
-        // OpenGL 상태 복구
         RenderSystem.lineWidth(1.0f);
         RenderSystem.enableCull();
         RenderSystem.depthMask(true);
@@ -939,32 +1178,31 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         float x2 = (float) (c.x + h), y2 = (float) (c.y + h), z2 = (float) (c.z + h);
         Matrix4f m = matrices.peek().getPositionMatrix();
 
-        // 아래
         vc.vertex(m, x1, y1, z1).color(r, g, b, a);
         vc.vertex(m, x2, y1, z1).color(r, g, b, a);
         vc.vertex(m, x2, y1, z2).color(r, g, b, a);
         vc.vertex(m, x1, y1, z2).color(r, g, b, a);
-        // 위
+
         vc.vertex(m, x1, y2, z1).color(r, g, b, a);
         vc.vertex(m, x1, y2, z2).color(r, g, b, a);
         vc.vertex(m, x2, y2, z2).color(r, g, b, a);
         vc.vertex(m, x2, y2, z1).color(r, g, b, a);
-        // 북
+
         vc.vertex(m, x1, y1, z1).color(r, g, b, a);
         vc.vertex(m, x1, y2, z1).color(r, g, b, a);
         vc.vertex(m, x2, y2, z1).color(r, g, b, a);
         vc.vertex(m, x2, y1, z1).color(r, g, b, a);
-        // 남
+
         vc.vertex(m, x1, y1, z2).color(r, g, b, a);
         vc.vertex(m, x2, y1, z2).color(r, g, b, a);
         vc.vertex(m, x2, y2, z2).color(r, g, b, a);
         vc.vertex(m, x1, y2, z2).color(r, g, b, a);
-        // 서
+
         vc.vertex(m, x1, y1, z1).color(r, g, b, a);
         vc.vertex(m, x1, y1, z2).color(r, g, b, a);
         vc.vertex(m, x1, y2, z2).color(r, g, b, a);
         vc.vertex(m, x1, y2, z1).color(r, g, b, a);
-        // 동
+
         vc.vertex(m, x2, y1, z1).color(r, g, b, a);
         vc.vertex(m, x2, y2, z1).color(r, g, b, a);
         vc.vertex(m, x2, y2, z2).color(r, g, b, a);
@@ -978,17 +1216,16 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         float x1 = (float) (c.x - h), y1 = (float) (c.y - h), z1 = (float) (c.z - h);
         float x2 = (float) (c.x + h), y2 = (float) (c.y + h), z2 = (float) (c.z + h);
 
-        // 바닥 4선
         drawLine(matrices, vc, x1, y1, z1, x2, y1, z1, r, g, b, a);
         drawLine(matrices, vc, x2, y1, z1, x2, y1, z2, r, g, b, a);
         drawLine(matrices, vc, x2, y1, z2, x1, y1, z2, r, g, b, a);
         drawLine(matrices, vc, x1, y1, z2, x1, y1, z1, r, g, b, a);
-        // 천장 4선
+
         drawLine(matrices, vc, x1, y2, z1, x2, y2, z1, r, g, b, a);
         drawLine(matrices, vc, x2, y2, z1, x2, y2, z2, r, g, b, a);
         drawLine(matrices, vc, x2, y2, z2, x1, y2, z2, r, g, b, a);
         drawLine(matrices, vc, x1, y2, z2, x1, y2, z1, r, g, b, a);
-        // 기둥 4선
+
         drawLine(matrices, vc, x1, y1, z1, x1, y2, z1, r, g, b, a);
         drawLine(matrices, vc, x2, y1, z1, x2, y2, z1, r, g, b, a);
         drawLine(matrices, vc, x2, y1, z2, x2, y2, z2, r, g, b, a);
@@ -1023,7 +1260,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
         private final Screen parent;
 
         public BaseFinderConfigScreen(Screen parent) {
-            super(Text.literal("BaseFinder 설정 (1.21.1)"));
+            super(Text.literal("BaseFinder 설정 (1.21.1 최적화)"));
             this.parent = parent;
         }
 
@@ -1037,7 +1274,6 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             int startY = Math.max(28, this.height / 2 - 102);
             int rowH = 22;
 
-            // 왼쪽 열: 색상 감지 토글
             addToggle(leftX, startY, colW, "보라 (상자/셜커)", () -> showPurple, v -> showPurple = v);
             addToggle(leftX, startY + rowH, colW, "초록 (일반 소리)", () -> showGreen, v -> showGreen = v);
             addToggle(leftX, startY + rowH * 2, colW, "노랑 (발소리/상자소리)", () -> showYellow, v -> showYellow = v);
@@ -1046,8 +1282,7 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
             addToggle(leftX, startY + rowH * 5, colW, "빨강 (희귀/다이아블록)", () -> showRed, v -> showRed = v);
             addToggle(leftX, startY + rowH * 6, colW, "하양 (레드스톤/갑옷거치대)", () -> showWhite, v -> showWhite = v);
 
-            // 오른쪽 열: 검정색 단일 선택(라디오) 4종 + ESP + 거리 + 관전
-            addBlackRadio(rightX, startY, colW, "검정: 고득점 기지", BLACK_MODE_HIGH_SCORE);
+            addBlackRadio(rightX, startY, colW, "검정: 고득점 기지(Y<0)", BLACK_MODE_HIGH_SCORE);
             addBlackRadio(rightX, startY + rowH, colW, "검정: 지하 기지 찾기", BLACK_MODE_BEST_BASE);
             addBlackRadio(rightX, startY + rowH * 2, colW, "검정: 죽은 좌표 안내", BLACK_MODE_DEATH_POS);
             addBlackRadio(rightX, startY + rowH * 3, colW, "검정: 구조물 안내", BLACK_MODE_STRUCTURES);
@@ -1078,7 +1313,6 @@ public class BaseFinderClient implements ClientModInitializer, SoundInstanceList
                 }
             ).dimensions(rightX, startY + rowH * 6, colW, 20).build());
 
-            // 하단: 모드 전체 ON/OFF + 닫기
             addToggle(leftX, startY + rowH * 7 + 6, colW, "모드 전체", () -> modEnabled, v -> modEnabled = v);
 
             this.addDrawableChild(ButtonWidget.builder(
